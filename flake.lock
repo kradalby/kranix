@@ -18,13 +18,26 @@
         "type": "github"
       }
     },
+    "go": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1793651780,
+        "narHash": "sha256-rGaEuA8GCcDEtIGoRWPxc0LlwpP9OXWFx2NvOEo0jik=",
+        "type": "tarball",
+        "url": "https://go.dev/dl/go1.27.4.src.tar.gz"
+      },
+      "original": {
+        "type": "tarball",
+        "url": "https://go.dev/dl/go1.27.4.src.tar.gz"
+      }
+    },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1790238896,
-        "narHash": "sha256-ym4BG18Pu2awiJIehla1Lo9xiB2QYRcCzW3SB74gEBY=",
+        "lastModified": 1795440876,
+        "narHash": "sha256-GW51Kwk3zVCD7/XRciUxdV0DIG+1RueWLbfdng2Y5Ss=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "34ca302a9572963c02e385c056be37c85ff51b77",
+        "rev": "332be32d7d0c4a8958a51915e145e99171b16107",
         "type": "github"
       },
       "original": {
@@ -37,6 +50,7 @@
     "root": {
       "inputs": {
         "flake-utils": "flake-utils",
+        "go": "go",
         "nixpkgs": "nixpkgs",
         "treefmt-nix": "treefmt-nix"
       }
