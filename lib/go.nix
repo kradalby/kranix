@@ -11,13 +11,59 @@
 # and ignores keys it doesn't use:
 #
 #   common = { inherit pkgs; root = ./.; pname = "app";
-#              vendorHash = "sha256-…"; goPkg = pkgs.go_1_27; };
+#              vendorHash = "sha256-…"; goSource = inputs.go; };
 #
 # Each check's src is fileset-filtered to only its inputs, so unrelated edits
 # hit the binary cache instead of rebuilding. Tests/lint run fully offline:
 # vendored goModules tree (-mod=vendor), or GOPROXY=off when vendorHash = null.
 { treefmt-nix }:
 let
+  # Go from a go.dev source tarball (`src`, e.g. a tack/flake input named `go`),
+  # built with pkgs' recipe for its major so the recipe's patches fit; go_latest
+  # when pkgs has none for that major yet. withGo rebuilds a nixpkgs Go tool
+  # with it.
+  goToolchain =
+    pkgs: src:
+    let
+      lib = pkgs.lib;
+      version = lib.removePrefix "go" (lib.head (lib.splitString "\n" (builtins.readFile "${src}/VERSION")));
+      mm = lib.versions.majorMinor version;
+      go = (pkgs."go_${lib.replaceStrings [ "." ] [ "_" ] mm}" or pkgs.go_latest).overrideAttrs {
+        inherit version src;
+      };
+      # Not pkgs.buildGoModule.override: overlays that alias it recurse.
+      buildGoModule = pkgs.callPackage "${pkgs.path}/pkgs/build-support/go/module.nix" { inherit go; };
+      # Every buildGoNNNModule too: a tool built on an older Go cannot read the
+      # newer Go's export data (golangci-lint pins one major behind).
+      withGo =
+        pkg:
+        pkg.override (
+          args:
+          builtins.intersectAttrs args (
+            { inherit go buildGoModule; buildGoLatestModule = buildGoModule; }
+            // lib.genAttrs (builtins.filter (n: builtins.match "buildGo[0-9]+Module" n != null) (builtins.attrNames args)) (
+              _: buildGoModule
+            )
+          )
+        );
+    in
+    { inherit go buildGoModule withGo; };
+
+  # The repo's Go: goSource's toolchain, else goPkg, else pkgs.go.
+  toolchainFor =
+    { pkgs, goSource ? null, goPkg ? null, ... }:
+    if goSource != null then
+      goToolchain pkgs goSource
+    else
+      let
+        go = if goPkg != null then goPkg else pkgs.go;
+      in
+      {
+        inherit go;
+        buildGoModule = pkgs.callPackage "${pkgs.path}/pkgs/build-support/go/module.nix" { inherit go; };
+        withGo = p: p;
+      };
+
   # Private: derive the shared context once from the common args.
   mkCtx =
     { pkgs
@@ -25,7 +71,6 @@ let
     , pname ? "app"
     , version ? "0.0.0"
     , vendorHash
-    , goPkg ? pkgs.go
     , embedDirs ? [ ] # extra //go:embed dirs, e.g. [ (root + "/static") ]
     , extraSrc ? [ ] # extra files/dirs tests read, e.g. [ (root + "/fixture.json") ]
     , excludeSrc ? [ ] # dirs to drop, e.g. a nested module [ (root + "/provider") ]
@@ -41,8 +86,10 @@ let
       # cache must be built with the same flags (-trimpath/-race/CGO) as its
       # consumer or Go's cache keys miss entirely.
     , ...
-    }:
+    }@args:
     let
+      tc = toolchainFor args;
+      goPkg = tc.go;
       lib = pkgs.lib;
       fs = lib.fileset;
       # Every directory named "testdata" anywhere under root — the `go test`
@@ -72,7 +119,7 @@ let
           ] ++ testdataDirs root ++ map fs.maybeMissing (embedDirs ++ extraSrc)))
           (fs.unions (map fs.maybeMissing ([ (root + "/vendor") ] ++ excludeSrc)));
       };
-      pkg = (pkgs.buildGoModule.override { go = goPkg; }) ({
+      pkg = tc.buildGoModule ({
         inherit pname version vendorHash proxyVendor;
         src = goSrc;
         doCheck = false;
@@ -104,7 +151,7 @@ let
         ln -s ${pkg.goModules} vendor
       '');
     in
-    { inherit pkgs lib goSrc pkg goEnv pname goPkg goCache; };
+    { inherit pkgs lib goSrc pkg goEnv pname goPkg goCache tc; };
 
   # Read the module path from a repo's go.mod (the `module <path>` line), used
   # as goimports' `-local` prefix so the repo's own packages group last.
@@ -136,23 +183,24 @@ let
     , nixFmt ? "nixfmt"
     , prettier ? false
     , localPrefix ? null
-    , goPkg ? pkgs.go
+    , tc
     , treefmtExtra ? { }
     }:
     let
       # goimports shells out to `go`, and gotools only *appends* nixpkgs'
-      # default go to PATH. Prepend goPkg instead of overriding gotools' go,
-      # which would rebuild gotools for every repo that pins a newer Go.
+      # default go to PATH, so prepend the repo's Go. With goSource the tools
+      # themselves are rebuilt on that Go too; with goPkg alone they are not,
+      # so a newer Go costs no rebuild.
       goimports = pkgs.writeShellScriptBin "goimports" ''
-        PATH=${goPkg}/bin''${PATH:+:$PATH} exec ${pkgs.gotools}/bin/goimports "$@"
+        PATH=${tc.go}/bin''${PATH:+:$PATH} exec ${tc.withGo pkgs.gotools}/bin/goimports "$@"
       '';
     in
     treefmt-nix.lib.evalModule pkgs (pkgs.lib.recursiveUpdate
       {
         projectRootFile = "go.mod";
         programs = {
-          gofumpt.enable = goFmt == "gofumpt";
-          gofmt = { enable = goFmt == "gofmt"; package = goPkg; };
+          gofumpt = { enable = goFmt == "gofumpt"; package = tc.withGo pkgs.gofumpt; };
+          gofmt = { enable = goFmt == "gofmt"; package = tc.go; };
           goimports = { enable = goFmt != "off"; package = goimports; };
           nixfmt.enable = nixFmt == "nixfmt";
           nixpkgs-fmt.enable = nixFmt == "nixpkgs-fmt";
@@ -170,7 +218,23 @@ let
   defaultPrettierExts = [ "css" "html" "js" "json" "jsx" "md" "mdx" "scss" "ts" "tsx" "vue" "yaml" "yml" ];
 in
 {
+  inherit goToolchain;
+
   goBuild = args: (mkCtx args).pkg;
+
+  # The repo's Go plus the usual Go dev tools built on it, for a devShell's
+  # `packages`. Take only what the repo uses.
+  goDevTools =
+    args:
+    let
+      tc = toolchainFor args;
+    in
+    {
+      inherit (tc) go;
+    }
+    // builtins.mapAttrs (_: tc.withGo) {
+      inherit (args.pkgs) gopls gotools golangci-lint gofumpt delve go-tools govulncheck;
+    };
 
   # nativeCheckInputs: extra tools on PATH during the test (e.g. softhsm, a db).
   # testEnv: extra shell run before `go test` (export integration env, etc.).
@@ -247,7 +311,7 @@ in
     { golangciLint ? null, ... }@args:
     let
       c = mkCtx args;
-      gcl = if golangciLint != null then golangciLint else c.pkgs.golangci-lint;
+      gcl = if golangciLint != null then golangciLint else c.tc.withGo c.pkgs.golangci-lint;
     in
     c.pkgs.stdenv.mkDerivation {
       name = "${c.pname}-golangci-lint";
@@ -319,10 +383,9 @@ in
     , prettier ? false
     , prettierExts ? defaultPrettierExts
     , goImportsLocal ? goModuleOf pkgs root
-    , goPkg ? pkgs.go
     , treefmtExtra ? { }
     , ...
-    }:
+    }@args:
     let
       lib = pkgs.lib;
       fs = lib.fileset;
@@ -354,7 +417,8 @@ in
       fmtSrc = fs.toSource { inherit root; inherit fileset; };
     in
     (treefmtFor pkgs {
-      inherit goFmt nixFmt prettier goPkg treefmtExtra;
+      inherit goFmt nixFmt prettier treefmtExtra;
+      tc = toolchainFor args;
       localPrefix = goImportsLocal;
     }).config.build.check fmtSrc;
 
@@ -366,12 +430,12 @@ in
     , nixFmt ? "nixfmt"
     , prettier ? false
     , goImportsLocal ? goModuleOf pkgs root
-    , goPkg ? pkgs.go
     , treefmtExtra ? { }
     , ...
-    }:
+    }@args:
     (treefmtFor pkgs {
-      inherit goFmt nixFmt prettier goPkg treefmtExtra;
+      inherit goFmt nixFmt prettier treefmtExtra;
+      tc = toolchainFor args;
       localPrefix = goImportsLocal;
     }).config.build.wrapper;
 }
