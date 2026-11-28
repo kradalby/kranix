@@ -1,4 +1,4 @@
-// Command example is a minimal Go module exercised by the flake-checks
+// Command example is a minimal Go module exercised by the kranix
 // helpers in CI.
 package main
 
