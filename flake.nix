@@ -6,6 +6,11 @@
     flake-utils.url = "github:numtide/flake-utils";
     treefmt-nix.url = "github:numtide/treefmt-nix";
     treefmt-nix.inputs.nixpkgs.follows = "nixpkgs";
+    # Dogfoods goSource: go.dev's source, newer than nixpkgs' Go.
+    go = {
+      url = "https://go.dev/dl/go1.27.4.src.tar.gz";
+      flake = false;
+    };
   };
 
   outputs =
@@ -13,6 +18,7 @@
     , nixpkgs
     , flake-utils
     , treefmt-nix
+    , go
     }:
     {
       lib = import ./lib/go.nix { inherit treefmt-nix; };
@@ -30,7 +36,7 @@
           root = ./examples/minimal;
           pname = "example";
           vendorHash = null;
-          goPkg = pkgs.go_1_27; # pin latest Go, also dogfoods the goPkg knob
+          goSource = go;
           prettier = true; # dogfood web/doc formatting (examples/minimal/README.md)
           # Dogfood the formatter escape hatches: shfmt is not a program this
           # lib enables, and "sh" is not an extension it collects, so
@@ -50,7 +56,11 @@
         packages.default = fc.goBuild common;
         formatter = fc.formatter common;
         devShells.default = pkgs.mkShell {
-          packages = [ pkgs.go_1_27 pkgs.gopls pkgs.golangci-lint pkgs.gofumpt pkgs.prek pkgs.gnumake ];
+          packages =
+            let
+              t = fc.goDevTools common;
+            in
+            [ t.go t.gopls t.golangci-lint t.gofumpt pkgs.prek pkgs.gnumake ];
         };
         checks = {
           build = fc.goBuild common;
