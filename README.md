@@ -1,6 +1,6 @@
 # kranix
 
-kradalby's shared Nix flake library. Cache-friendly checks, one function per check, One function per check, composed in
+kradalby's shared Nix flake library: cache-friendly checks, one function per check, composed in
 your flake's `checks` so `nix build .#checks.<system>.<name>` is the CI gate.
 
 ## Use
