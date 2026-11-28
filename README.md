@@ -26,7 +26,7 @@ your flake's `checks` so `nix build .#checks.<system>.<name>` is the CI gate.
           pname = "myapp";
           version = "0.1.0";
           vendorHash = "sha256-…"; # null if dep-free or vendored in-tree
-          goPkg = pkgs.go_1_27;    # optional, defaults to pkgs.go
+          goSource = inputs.go;    # optional: go.dev source tarball, see below
         };
       in
       {
@@ -52,8 +52,17 @@ your flake's `checks` so `nix build .#checks.<system>.<name>` is the CI gate.
 | `goGenerate common`  | `go generate` drift check       | regenerates in the sandbox, fails on diff; `generateCommand`, `preGen`/`postGen` |
 | `goFormat common`    | treefmt check                   | gofumpt + goimports + nixfmt; `prettier = true` adds web/doc files      |
 | `formatter common`   | `nix fmt` wrapper               | the flake's `formatter` output                                          |
+| `goDevTools common`  | attrset of tools                | `go`, gopls, gotools, golangci-lint, gofumpt, delve, go-tools, govulncheck on the repo's Go, for a devShell |
+| `goToolchain pkgs src` | `{ go, buildGoModule, withGo }` | Go from a go.dev source tarball; `withGo pkg` rebuilds a nixpkgs Go tool on it |
 
-`common` keys: `pkgs`, `root`, `pname`, `vendorHash` (required); `version`, `goPkg`,
+## Go toolchain
+
+nixpkgs lags Go releases. Set `goSource` to go.dev's source tarball (a flake or
+tack input named `go`) and every function uses Go built from it, with nixpkgs'
+recipe for that major: the package, tests, golangci-lint, gofumpt and
+goimports. Without it, `goPkg` (default `pkgs.go`) is used as before.
+
+`common` keys: `pkgs`, `root`, `pname`, `vendorHash` (required); `version`, `goSource`, `goPkg`,
 `embedDirs` (extra `//go:embed` dirs), `extraSrc`, `excludeSrc`, `goSkip`, `goRace`,
 `goTags`, `proxyVendor`, `goCache`, `prettier`, `fmtExclude`, `fmtExts`, `fmtInclude`,
 `goFmt`, `nixFmt`, `treefmtExtra` (optional). Each function takes `...` and ignores keys
