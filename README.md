@@ -1,6 +1,6 @@
-# flake-checks
+# kranix
 
-Reusable, cache-friendly Nix flake checks. One function per check, composed in
+kradalby's shared Nix flake library. Cache-friendly checks, one function per check, One function per check, composed in
 your flake's `checks` so `nix build .#checks.<system>.<name>` is the CI gate.
 
 ## Use
@@ -10,16 +10,16 @@ your flake's `checks` so `nix build .#checks.<system>.<name>` is the CI gate.
   inputs = {
     nixpkgs.url = "nixpkgs/nixpkgs-unstable";
     flake-utils.url = "github:numtide/flake-utils";
-    flake-checks.url = "github:kradalby/flake-checks";
-    flake-checks.inputs.nixpkgs.follows = "nixpkgs"; # required: shared store paths / cache
+    kranix.url = "github:kradalby/kranix";
+    kranix.inputs.nixpkgs.follows = "nixpkgs"; # required: shared store paths / cache
   };
 
-  outputs = { self, nixpkgs, flake-utils, flake-checks, ... }:
+  outputs = { self, nixpkgs, flake-utils, kranix, ... }:
     # not eachDefaultSystem: nixpkgs 26.11 dropped x86_64-darwin
     flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ] (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
-        fc = flake-checks.lib;
+        kn = kranix.lib;
         common = {
           inherit pkgs;
           root = ./.;
@@ -30,13 +30,13 @@ your flake's `checks` so `nix build .#checks.<system>.<name>` is the CI gate.
         };
       in
       {
-        packages.default = fc.goBuild common;
-        formatter = fc.formatter common;
+        packages.default = kn.goBuild common;
+        formatter = kn.formatter common;
         checks = {
-          build = fc.goBuild common;
-          gotest = fc.goTest common;
-          golangci-lint = fc.goLint common;
-          formatting = fc.goFormat common;
+          build = kn.goBuild common;
+          gotest = kn.goTest common;
+          golangci-lint = kn.goLint common;
+          formatting = kn.goFormat common;
         };
       });
 }

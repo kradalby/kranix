@@ -1,5 +1,5 @@
 {
-  description = "Reusable, cache-friendly Nix flake checks (Go).";
+  description = "kradalby's shared Nix flake library: cache-friendly Go checks and toolchain.";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -29,7 +29,7 @@
       system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
-        fc = self.lib;
+        kn = self.lib;
         # Dogfood the helpers against a minimal module so the lib has its own CI.
         common = {
           inherit pkgs;
@@ -53,21 +53,21 @@
         };
       in
       {
-        packages.default = fc.goBuild common;
-        formatter = fc.formatter common;
+        packages.default = kn.goBuild common;
+        formatter = kn.formatter common;
         devShells.default = pkgs.mkShell {
           packages =
             let
-              t = fc.goDevTools common;
+              t = kn.goDevTools common;
             in
             [ t.go t.gopls t.golangci-lint t.gofumpt pkgs.prek pkgs.gnumake ];
         };
         checks = {
-          build = fc.goBuild common;
-          gotest = fc.goTest common;
-          golangci-lint = fc.goLint common;
-          generate = fc.goGenerate common;
-          formatting = fc.goFormat common;
+          build = kn.goBuild common;
+          gotest = kn.goTest common;
+          golangci-lint = kn.goLint common;
+          generate = kn.goGenerate common;
+          formatting = kn.goFormat common;
         };
       }
     );
