@@ -30,6 +30,7 @@
       let
         pkgs = nixpkgs.legacyPackages.${system};
         kn = self.lib;
+        example = kn.callGoApp pkgs go ./examples/minimal/package.nix { };
         # Dogfood the helpers against a minimal module so the lib has its own CI.
         common = {
           inherit pkgs;
@@ -37,6 +38,7 @@
           pname = "example";
           vendorHash = null;
           goSource = go;
+          package = example;
           prettier = true; # dogfood web/doc formatting (examples/minimal/README.md)
           # Dogfood the formatter escape hatches: shfmt is not a program this
           # lib enables, and "sh" is not an extension it collects, so
@@ -53,7 +55,7 @@
         };
       in
       {
-        packages.default = kn.goBuild common;
+        packages.default = example;
         formatter = kn.formatter common;
         devShells.default = pkgs.mkShell {
           packages =
@@ -63,7 +65,7 @@
             [ t.go t.gopls t.golangci-lint t.gofumpt pkgs.prek pkgs.gnumake ];
         };
         checks = {
-          build = kn.goBuild common;
+          build = example;
           gotest = kn.goTest common;
           golangci-lint = kn.goLint common;
           generate = kn.goGenerate common;
