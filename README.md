@@ -54,6 +54,7 @@ your flake's `checks` so `nix build .#checks.<system>.<name>` is the CI gate.
 | `formatter common`   | `nix fmt` wrapper               | the flake's `formatter` output                                          |
 | `goDevTools common`  | attrset of tools                | `go`, gopls, gotools, golangci-lint, gofumpt, delve, go-tools, govulncheck on the repo's Go, for a devShell |
 | `goToolchain pkgs src` | `{ go, buildGoModule, withGo }` | Go from a go.dev source tarball; `withGo pkg` rebuilds a nixpkgs Go tool on it |
+| `callGoApp pkgs src ./package.nix {}` | the repo's package | `pkgs.callPackage` plus the pinned `buildGoModule`; overlay, `packages` and module default all use it |
 
 ## Go toolchain
 
@@ -62,7 +63,18 @@ tack input named `go`) and every function uses Go built from it, with nixpkgs'
 recipe for that major: the package, tests, golangci-lint, gofumpt and
 goimports. Without it, `goPkg` (default `pkgs.go`) is used as before.
 
-`common` keys: `pkgs`, `root`, `pname`, `vendorHash` (required); `version`, `goSource`, `goPkg`,
+Build the app once, from a callPackage-style `package.nix`, and pass it to the
+checks as `package` so they reuse it instead of building a second copy:
+
+```nix
+callApp = pkgs: kn.callGoApp pkgs inputs.go ./package.nix { };
+overlays.default = final: _: { myapp = callApp final; };
+packages.default = callApp pkgs;            # nixpkgs.legacyPackages.${system}
+checks.build = callApp pkgs;                # common.package = callApp pkgs;
+# module: package option default = callApp pkgs;  (the host's pkgs)
+```
+
+`common` keys: `pkgs`, `root`, `pname`, `vendorHash` (required); `version`, `goSource`, `package`, `goPkg`,
 `embedDirs` (extra `//go:embed` dirs), `extraSrc`, `excludeSrc`, `goSkip`, `goRace`,
 `goTags`, `proxyVendor`, `goCache`, `prettier`, `fmtExclude`, `fmtExts`, `fmtInclude`,
 `goFmt`, `nixFmt`, `treefmtExtra` (optional). Each function takes `...` and ignores keys

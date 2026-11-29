@@ -28,7 +28,10 @@ let
       lib = pkgs.lib;
       version = lib.removePrefix "go" (lib.head (lib.splitString "\n" (builtins.readFile "${src}/VERSION")));
       mm = lib.versions.majorMinor version;
-      go = (pkgs."go_${lib.replaceStrings [ "." ] [ "_" ] mm}" or pkgs.go_latest).overrideAttrs {
+      # The compiler runs on the build machine, as nixpkgs' buildGoNNNModule
+      # uses buildPackages.go_1_NN; same derivation when not cross-compiling.
+      bp = pkgs.buildPackages;
+      go = (bp."go_${lib.replaceStrings [ "." ] [ "_" ] mm}" or bp.go_latest).overrideAttrs {
         inherit version src;
       };
       # Not pkgs.buildGoModule.override: overlays that alias it recurse.
@@ -64,6 +67,13 @@ let
         withGo = p: p;
       };
 
+  # A callPackage-style package.nix built with pkgs and the pinned Go. The one
+  # place a repo's overlay, packages and module default build its app, so all
+  # three are the same derivation on the same pkgs.
+  callGoApp =
+    pkgs: src: path: args:
+    pkgs.callPackage path ({ inherit (goToolchain pkgs src) buildGoModule; } // args);
+
   # Private: derive the shared context once from the common args.
   mkCtx =
     { pkgs
@@ -80,6 +90,8 @@ let
     , proxyVendor ? false # fetch via `go mod download` (module proxy) instead
       # of `go mod vendor`; needed when deps live only behind a build tag
       # (e.g. //go:build e2e), which `go mod vendor` drops.
+    , package ? null # the repo's own package (callGoApp); checks reuse its
+      # goModules instead of building a second copy of the app.
     , goCache ? null # a derivation whose setup hook seeds $TMPDIR/go-cache with
       # precompiled deps (e.g. numtide/build-go-cache); wired into the build and
       # every check so dep compilation is amortized across derivations. The
@@ -119,7 +131,7 @@ let
           ] ++ testdataDirs root ++ map fs.maybeMissing (embedDirs ++ extraSrc)))
           (fs.unions (map fs.maybeMissing ([ (root + "/vendor") ] ++ excludeSrc)));
       };
-      pkg = tc.buildGoModule ({
+      pkg = if package != null then package else tc.buildGoModule ({
         inherit pname version vendorHash proxyVendor;
         src = goSrc;
         doCheck = false;
@@ -218,7 +230,7 @@ let
   defaultPrettierExts = [ "css" "html" "js" "json" "jsx" "md" "mdx" "scss" "ts" "tsx" "vue" "yaml" "yml" ];
 in
 {
-  inherit goToolchain;
+  inherit goToolchain callGoApp;
 
   goBuild = args: (mkCtx args).pkg;
 
