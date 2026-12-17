@@ -6,6 +6,7 @@
 #   lib.goGenerate common   → checks.generate      (go generate drift)
 #   lib.goFormat   common   → checks.formatting    (treefmt)
 #   lib.formatter  common   → formatter            (`nix fmt`)
+#   (lib.prometheusRules lives in prometheus.nix)
 #
 # `common` is one attrset shared across the calls; each function takes `...`
 # and ignores keys it doesn't use:

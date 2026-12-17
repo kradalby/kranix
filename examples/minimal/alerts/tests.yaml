@@ -1,0 +1,21 @@
+rule_files:
+  - example.rules.yaml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'up{job="example-beta",instance="host:80"}'
+        values: "1 0x10"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ExampleDown
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: ExampleDown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: example-beta
+              instance: host:80
+            exp_annotations:
+              summary: example on host:80 is down
