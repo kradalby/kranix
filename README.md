@@ -56,6 +56,18 @@ your flake's `checks` so `nix build .#checks.<system>.<name>` is the CI gate.
 | `goToolchain pkgs src` | `{ go, buildGoModule, withGo }` | Go from a go.dev source tarball; `withGo pkg` rebuilds a nixpkgs Go tool on it |
 | `callGoApp pkgs src ./package.nix {}` | the repo's package | `pkgs.callPackage` plus the pinned `buildGoModule`; overlay, `packages` and module default all use it |
 
+## Prometheus rules
+
+`prometheusRules { inherit pkgs; name; src = ./alerts; }` ships a service's alerts
+beside the metrics they read, the way `grafanaDashboards` ships its dashboards.
+`src` holds `*.rules.yaml` and a promtool `tests.yaml`. The build runs
+`promtool check rules`, `promtool test rules`, and fails on any alert no test names.
+The output is a directory of the rule files: expose it as `packages.prometheusRules`
+and as a check, and list it in a fleet's `services.prometheus.ruleFiles`.
+
+Rules that match their own scrape job use a prefix (`up{job=~"app.*"}`), so a fleet
+may name the job `app-beta`.
+
 ## Go toolchain
 
 nixpkgs lags Go releases. Set `goSource` to go.dev's source tarball (a flake or

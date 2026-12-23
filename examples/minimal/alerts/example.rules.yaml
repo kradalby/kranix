@@ -1,0 +1,10 @@
+groups:
+  - name: example
+    rules:
+      - alert: ExampleDown
+        expr: up{job=~"example.*"} == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: example on {{ $labels.instance }} is down

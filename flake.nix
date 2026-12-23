@@ -21,7 +21,7 @@
     , go
     }:
     {
-      lib = import ./lib/go.nix { inherit treefmt-nix; };
+      lib = import ./lib/go.nix { inherit treefmt-nix; } // import ./lib/prometheus.nix;
     }
     # eachDefaultSystem still lists x86_64-darwin, which nixpkgs 26.11 dropped:
     # evaluating any output for it throws.
@@ -70,6 +70,25 @@
           golangci-lint = kn.goLint common;
           generate = kn.goGenerate common;
           formatting = kn.goFormat common;
+          prometheus-rules = kn.prometheusRules {
+            inherit pkgs;
+            name = "example";
+            src = ./examples/minimal/alerts;
+          };
+          # The coverage gate must reject an alert that no test names.
+          prometheus-rules-untested = pkgs.testers.testBuildFailure (kn.prometheusRules {
+            inherit pkgs;
+            name = "untested";
+            src = pkgs.runCommand "untested-alerts" { } ''
+              mkdir $out
+              cp ${./examples/minimal/alerts}/* $out/
+              chmod u+w $out/*
+              cat >>$out/example.rules.yaml <<'YAML'
+                    - alert: ExampleUntested
+                      expr: vector(1)
+              YAML
+            '';
+          });
         };
       }
     );
