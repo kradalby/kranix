@@ -70,6 +70,13 @@
           golangci-lint = kn.goLint common;
           generate = kn.goGenerate common;
           formatting = kn.goFormat common;
+        }
+        # The same on every system, so one is enough.
+        // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          ci-plan = pkgs.runCommand "ci-plan" { nativeBuildInputs = [ pkgs.jq pkgs.yq-go ]; } ''
+            bash ${./tests/plan.sh} ${./.github/workflows/flake.yml}
+            touch $out
+          '';
         };
       }
     );
