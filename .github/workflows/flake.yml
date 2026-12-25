@@ -30,7 +30,7 @@ jobs:
       actions: read
       id-token: write
     outputs:
-      matrix: ${{ steps.matrix.outputs.matrix }}
+      matrix: ${{ steps.rows.outputs.matrix }}
       any-jobs: ${{ steps.matrix.outputs.any-jobs }}
     steps:
       - uses: actions/checkout@v7.0.1
@@ -97,13 +97,25 @@ jobs:
           flake: "."
           nix-eval-jobs: ${{ runner.temp }}/eval-jobs
           runner-map: aarch64-darwin=macos-15
+      # An account gets five Macs at once, and jobs share no store, so every Mac
+      # would compile the same dependencies. One per repo builds it all.
+      - id: rows
+        name: Put Mac builds on one runner
+        env:
+          MATRIX: ${{ steps.matrix.outputs.matrix }}
+        run: |
+          jq -r '"matrix=" + ({include: (
+            (.include | map(select(.system != "aarch64-darwin"))) +
+            (.include | map(select(.system == "aarch64-darwin")) | if . == [] then [] else
+              [.[0] + {name: "aarch64-darwin", installables: (map(.installables) | join(" "))}] end)
+          )} | tojson)' <<< "$MATRIX" >> "$GITHUB_OUTPUT"
       # Not hestia's own derivation hand-over: it deduplicates against packs
       # GitHub has evicted, so builds in a quiet repo cannot fetch them
       # (Mic92/hestia#196). As a plain cache, a miss only costs a rebuild.
       - name: Export derivations
         if: steps.matrix.outputs.any-jobs == 'true'
         env:
-          MATRIX: ${{ steps.matrix.outputs.matrix }}
+          MATRIX: ${{ steps.rows.outputs.matrix }}
         run: |
           jq -r '.include[].installables | split(" ")[] | rtrimstr("^*")' <<< "$MATRIX" |
             nix copy --stdin --quiet --to "file://$RUNNER_TEMP/drvs?compression=none"
@@ -151,7 +163,7 @@ jobs:
       - name: Build
         run: |
           read -ra installables <<< "$INSTALLABLES"
-          nix build -L --no-link --print-out-paths "${installables[@]}" > "$RUNNER_TEMP/paths"
+          nix build -L --keep-going --no-link --print-out-paths "${installables[@]}" > "$RUNNER_TEMP/paths"
       - name: Upload to tsnixcache
         if: env.PUBLISH == 'true' && env.TS_CLIENT_ID != ''
         run: nix copy --to 'http://tsnixcache?compression=zstd' --stdin < "$RUNNER_TEMP/paths"
