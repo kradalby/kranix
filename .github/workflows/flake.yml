@@ -40,7 +40,7 @@ jobs:
       id-token: write
     outputs:
       matrix: ${{ steps.rows.outputs.matrix }}
-      any-jobs: ${{ steps.matrix.outputs.any-jobs }}
+      any-jobs: ${{ steps.rows.outputs.any-jobs }}
     steps:
       - uses: actions/checkout@v7.0.1
       # Before nix: tsnixcache is reachable on the tailnet only.
@@ -96,11 +96,12 @@ jobs:
           EOF
           cat > "$RUNNER_TEMP/eval-jobs" <<'EOF'
           #!/usr/bin/env bash
+          set -o pipefail
           args=(--workers 4 --max-memory-size 3072 --select "$(cat "$RUNNER_TEMP/select.nix")")
           if [ "$PUBLISH" = true ] && [ -n "$TS_CLIENT_ID" ]; then
             args+=(--option substituters "http://tsnixcache https://cache.nixos.org")
           fi
-          exec nix run nixpkgs#nix-eval-jobs -- "${args[@]}" "$@"
+          nix run nixpkgs#nix-eval-jobs -- "${args[@]}" "$@" | tee "$RUNNER_TEMP/jobs.jsonl"
           EOF
           chmod +x "$RUNNER_TEMP/eval-jobs"
       - id: matrix
@@ -109,30 +110,54 @@ jobs:
           flake: "."
           nix-eval-jobs: ${{ runner.temp }}/eval-jobs
           runner-map: aarch64-darwin=macos-15
-      # An account gets five Macs at once, and jobs share no store, so every Mac
-      # would compile the same dependencies. One per repo builds it all.
+      # An account gets five Macs at once, so start one per repo, and only for
+      # work that needs it. preferLocalBuild marks what is cheaper to build than
+      # to fetch: config files, symlink trees, a darwin system itself. The Mac
+      # that uses them builds them in seconds, and evaluation has checked them
+      # here. What remains goes to a runner of its own system, so the Linux image
+      # inside a darwin system builds on Linux. Checks always run.
       - id: rows
-        name: Put Mac builds on one runner
+        name: Use a Mac only for real Mac builds
         env:
           MATRIX: ${{ steps.matrix.outputs.matrix }}
         run: |
-          jq -r '"matrix=" + ({include: (
-            (.include | map(select(.system != "aarch64-darwin"))) +
-            (.include | map(select(.system == "aarch64-darwin")) | if . == [] then [] else
-              [.[0] + {name: "aarch64-darwin", installables: (map(.installables) | join(" "))}] end)
-          )} | tojson)' <<< "$MATRIX" >> "$GITHUB_OUTPUT"
+          cd "$RUNNER_TEMP"
+          jq --slurpfile jobs jobs.jsonl '
+            [.include[] | select(.system == "aarch64-darwin") | .installables | split(" ")[] | rtrimstr("^*")] as $drvs |
+            [$jobs[] | select(.drvPath | IN($drvs[]))] |
+            ([.[] | select(.attr | startswith("checks.")) | .drvPath] | unique) as $checks |
+            {checks: $checks, rest: ([.[] | select(.drvPath | IN($checks[]) | not) | .drvPath, .neededBuilds[]?] | unique)}
+          ' <<< "$MATRIX" > mac.json
+          jq -r '.rest[]' mac.json | xargs -r nix derivation show | jq -s '
+            [.[] | (.derivations // .) | to_entries[] | {
+              drv: ("/nix/store/" + (.key | ltrimstr("/nix/store/"))),
+              system: .value.system,
+              local: ((.value.env.preferLocalBuild // .value.structuredAttrs.preferLocalBuild) | IN("1", true))
+            }]' > drvs.json
+          jq -r '"left to the Mac that uses it: " + (.[] | select(.local) | .drv)' drvs.json
+          jq -r --slurpfile mac mac.json --slurpfile drvs drvs.json '
+            {"aarch64-darwin": "macos-15", "aarch64-linux": "ubuntu-24.04-arm", "x86_64-linux": "ubuntu-24.04"} as $os |
+            ($mac[0].checks | map({drv: ., system: "aarch64-darwin"})) + ($drvs[0] | map(select(.local | not))) |
+            group_by(.system) | map(select($os[.[0].system]) | {
+              name: (.[0].system + if .[0].system == "aarch64-darwin" then "" else " for aarch64-darwin" end),
+              system: .[0].system, os: $os[.[0].system],
+              installables: (map(.drv + "^*") | join(" "))
+            }) as $rows |
+            ($matrix.include | map(select(.system != "aarch64-darwin"))) + $rows |
+            "matrix=" + ({include: .} | tojson), "any-jobs=\(. != [])"
+          ' -n --argjson matrix "$MATRIX" >> "$GITHUB_OUTPUT"
       # Not hestia's own derivation hand-over: it deduplicates against packs
       # GitHub has evicted, so builds in a quiet repo cannot fetch them
       # (Mic92/hestia#196). As a plain cache, a miss only costs a rebuild.
       - name: Export derivations
-        if: steps.matrix.outputs.any-jobs == 'true'
+        if: steps.rows.outputs.any-jobs == 'true'
         env:
           MATRIX: ${{ steps.rows.outputs.matrix }}
         run: |
           jq -r '.include[].installables | split(" ")[] | rtrimstr("^*")' <<< "$MATRIX" |
             nix copy --stdin --quiet --to "file://$RUNNER_TEMP/drvs?compression=none"
           tar -C "$RUNNER_TEMP" -c drvs | zstd -q > "$RUNNER_TEMP/drvs.tar.zst"
-      - if: steps.matrix.outputs.any-jobs == 'true'
+      - if: steps.rows.outputs.any-jobs == 'true'
         uses: actions/upload-artifact@v7.0.2
         with:
           name: drvs

@@ -165,7 +165,11 @@ jobs:
 
 Require `nix / result` in branch rules; the other job names follow the flake.
 Builds read the Actions cache first, then tsnixcache. Only default-branch builds are
-uploaded to tsnixcache. All Mac builds of a repo share one runner.
+uploaded to tsnixcache.
+
+A repo starts at most one Mac, and only when something real is missing: a check, or a
+derivation without `preferLocalBuild`. A darwin system whose packages are cached needs
+none. Linux builds inside a darwin system run on Linux.
 
 Action versions are tags, locked to commits in `.github/workflows/actions.lock`. After
 changing a `uses:`, run `gh actions-lock`.
