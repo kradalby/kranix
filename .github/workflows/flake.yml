@@ -44,12 +44,16 @@ jobs:
           audience: ${{ env.TS_AUDIENCE }}
           tags: tag:github-builder
       # access-tokens: unauthenticated GitHub API calls are rate limited per IP.
+      #
+      # kvm: arm runners have none. qemu falls back to emulation by itself; only
+      # nix's feature gate refuses to start the test.
       - &nix
         uses: NixOS/nix-installer-action@a327cb1833c3e1477682d112e58a40b219d22b78 # v1.1.1
         with:
           extra-conf: |
             connect-timeout = 5
             fallback = true
+            extra-system-features = kvm
             access-tokens = github.com=${{ github.token }}
             ${{ env.PUBLISH == 'true' && env.TS_CLIENT_ID != '' && 'extra-substituters = http://tsnixcache?priority=30' || '' }}
             extra-trusted-public-keys = tsnixcache:Chid5Mll6U8ZUCio/j4KqxgtIeqPxH8Duqpz96TU4Es=
