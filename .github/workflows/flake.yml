@@ -156,9 +156,12 @@ jobs:
             perSystem = name: s:
               mapAttrs (sys: mapAttrs (n: drv "${name}.${sys}.${n}"))
                 (keep (sys: _: sys != "x86_64-darwin" && wanted sys) s);
+            # garnix cannot build a host with a dot in its name, so flakes repeat
+            # dev.ldn as dev-ldn. Evaluate such a pair once.
+            repeated = s: n: builtins.match ".*\\..*" n != null && s ? ${builtins.replaceStrings [ "." ] [ "-" ] n};
             hosts = f: name: s:
               mapAttrs (n: c: drv "${name}.${n}" (f c))
-                (keep (_: c: systems == [ ] || wanted c.pkgs.stdenv.hostPlatform.system) s);
+                (keep (n: c: !repeated s n && (systems == [ ] || wanted c.pkgs.stdenv.hostPlatform.system)) s);
             pick = name: f: if outputs ? ${name} then { ${name} = f name outputs.${name}; } else { };
           in
           pick "checks" perSystem
