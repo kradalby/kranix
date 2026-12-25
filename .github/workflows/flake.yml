@@ -55,14 +55,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: current, prio: 35, check: '--check-cache-status'}
-          - {name: no-tsnixcache, prio: 35, check: '', subst: 'substituters = https://cache.nixos.org https://nixos-raspberrypi.cachix.org'}
+          - {name: cold-4x3072, workers: 4, mem: 3072, seed: true}
+          - {name: cold-3x4608, workers: 3, mem: 4608}
     name: ${{ matrix.name }}
     permissions:
       contents: read
       actions: read
       id-token: write
-    steps:
+    steps: &steps
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
@@ -94,13 +94,13 @@ jobs:
       - &nix
         uses: NixOS/nix-installer-action@v1.1.1
         with:
-          github-token: ${{ github.job == 'eval' && github.token || '' }}
+          github-token: ${{ github.token }}
           extra-conf: |
             connect-timeout = 60
             fallback = true
             always-allow-substitutes = true
             ${{ runner.os == 'Linux' && runner.arch == 'ARM64' && 'extra-system-features = kvm' || '' }}
-            extra-substituters = ${{ env.TS_CLIENT_ID != '' && format('http://tsnixcache?priority={0}', matrix.prio) || 'https://cache.nixos.org' }} ${{ true && 'https://nixos-raspberrypi.cachix.org' || '' }}
+            extra-substituters = ${{ env.TS_CLIENT_ID != '' && 'http://tsnixcache?priority=35' || 'https://cache.nixos.org' }} ${{ true && 'https://nixos-raspberrypi.cachix.org' || '' }}
             extra-trusted-public-keys = tsnixcache:Chid5Mll6U8ZUCio/j4KqxgtIeqPxH8Duqpz96TU4Es= ${{ true && 'nixos-raspberrypi.cachix.org-1:4iMO9LXa8BqhU+Rpg6LQKiGa2lsNh/j2oiYLNOQ5sPI=' || '' }}
       # From kranix's own lock, so the runner image cannot change what a step does.
       # As store paths: only this job has to evaluate nixpkgs for them.
@@ -193,33 +193,56 @@ jobs:
             --select "$(cat "$RUNNER_TEMP/select.nix")" "$@" | tee "$RUNNER_TEMP/jobs.jsonl"
           EOF
           chmod +x "$RUNNER_TEMP/eval-jobs"
+      - if: matrix.warm
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: nix-cache
+          path: ${{ runner.temp }}/seed
       - name: Measure
         env:
-          CHECK: ${{ matrix.check }}
-          NIX_CONFIG: ${{ matrix.subst }}
+          NIX_CONFIG: substituters = https://cache.nixos.org https://nixos-raspberrypi.cachix.org
         run: |
-          t0=$(date +%s)
-          nix build --no-link --print-out-paths --inputs-from "$KRANIX" nixpkgs#nix-eval-jobs > nej
-          echo "RESULT tool $(( $(date +%s) - t0 ))s"
-          for pass in cold warm; do
+          nej=$(nix build --no-link --print-out-paths --inputs-from "$KRANIX" nixpkgs#nix-eval-jobs)
+          if [ -d "$RUNNER_TEMP/seed" ]; then
             t0=$(date +%s)
-            timeout 660 "$(cat nej)/bin/nix-eval-jobs" --workers 4 --max-memory-size 3072 --select "$(cat "$RUNNER_TEMP/select.nix")" \
-              --flake . $CHECK --meta --force-recurse 2> "$RUNNER_TEMP/err" |
-              while read -r l; do echo "$(( $(date +%s) - t0 )) $l"; done > "$RUNNER_TEMP/out" || true
-            echo "RESULT $pass total $(( $(date +%s) - t0 ))s, first job $(head -1 "$RUNNER_TEMP/out" | cut -d' ' -f1)s, jobs $(wc -l < "$RUNNER_TEMP/out")"
-            cut -d' ' -f2- "$RUNNER_TEMP/out" | jq -rs 'sort_by(-.stats.wallMs)[:8][] | "RESULT   \(.stats.wallMs/1000|floor)s \(.attr)"'
-            grep -oE "from '[^']*'" "$RUNNER_TEMP/err" | sort | uniq -c | sed 's/^/RESULT  copied /' || true
-            grep -iE "error|partial|disabling|timeout" "$RUNNER_TEMP/err" | cut -c1-200 | head -5 | sed 's/^/RESULT  err /' || true
-          done
-          t0=$(date +%s%N)
-          cut -d' ' -f2- "$RUNNER_TEMP/out" | jq -r '.outputs // {} | .[] // empty' | while read -r o; do
-            h=${o#/nix/store/}; h=${h%%-*}
-            for c in http://tsnixcache https://cache.nixos.org https://nixos-raspberrypi.cachix.org; do
-              echo "RESULT head $(curl -s --head -m 20 -o /dev/null -w '%{http_code}' $c/$h.narinfo) $c ${o#*-}"
-            done
-          done
-          echo "RESULT heads took $(( ($(date +%s%N) - t0) / 1000000 ))ms"
-          for h in 3mwxyk9949dqs248dc36y5jwvh69nmb7; do
-            curl -s -m 20 -o /dev/null -w 'RESULT tsnixcache %{speed_download} B/s\n' "http://tsnixcache/nar/$h.nar.zstd" || true
-            curl -s -m 20 -o /dev/null -w 'RESULT cache.nixos.org %{speed_download} B/s\n' https://cache.nixos.org/nar/0az5k06rxpdp5nbffimmdwh06pbm64jp5lgmxy1m1k9p14mpavhr.nar.zst
-          done
+            zstd -dc "$RUNNER_TEMP/seed/nix.tar.zst" | tar -C ~/.cache -x
+            echo "RESULT unpack $(( $(date +%s) - t0 ))s"
+          fi
+          t0=$(date +%s)
+          "$nej/bin/nix-eval-jobs" --workers ${{ matrix.workers }} --max-memory-size ${{ matrix.mem }} \
+            --select "$(cat "$RUNNER_TEMP/select.nix")" --flake . --meta --force-recurse 2> "$RUNNER_TEMP/err" |
+            while read -r l; do echo "$(( $(date +%s) - t0 )) $l"; done > "$RUNNER_TEMP/out"
+          echo "RESULT total $(( $(date +%s) - t0 ))s, jobs $(wc -l < "$RUNNER_TEMP/out")"
+          while read -r t l; do echo "RESULT   at ${t}s $(jq -r '"\(.attr) \(.drvPath // .error)"' <<< "$l")"; done < "$RUNNER_TEMP/out"
+          grep -c 'into the Git cache' "$RUNNER_TEMP/err" | sed 's/^/RESULT unpacked /' || true
+          grep -c 'copying path' "$RUNNER_TEMP/err" | sed 's/^/RESULT copied /' || true
+          grep -E 'budget|killing|restarting' "$RUNNER_TEMP/err" | cut -c1-200 | sed 's/^/RESULT /' || true
+          du -sm ~/.cache/nix/* | sort -rn | head -5 | sed 's/^/RESULT MB /'
+          t0=$(date +%s)
+          tar -C ~/.cache -c nix | zstd -q -T0 > "$RUNNER_TEMP/nix.tar.zst"
+          echo "RESULT packed $(du -m "$RUNNER_TEMP/nix.tar.zst" | cut -f1) MB in $(( $(date +%s) - t0 ))s"
+      - if: matrix.seed
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: nix-cache
+          path: ${{ runner.temp }}/nix.tar.zst
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+
+  warm:
+    needs: eval
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: warm-4x3072, workers: 4, mem: 3072, warm: true}
+          - {name: warm-3x4608, workers: 3, mem: 4608, warm: true}
+    name: ${{ matrix.name }}
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps: *steps
