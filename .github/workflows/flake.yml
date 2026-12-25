@@ -33,12 +33,12 @@ jobs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       any-jobs: ${{ steps.matrix.outputs.any-jobs }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
       # Before nix: tsnixcache is reachable on the tailnet only.
       - &tailnet
         name: Join tailnet
         if: env.PUBLISH == 'true' && env.TS_CLIENT_ID != ''
-        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+        uses: tailscale/github-action@v4.4.0
         with:
           oauth-client-id: ${{ env.TS_CLIENT_ID }}
           audience: ${{ env.TS_AUDIENCE }}
@@ -48,7 +48,7 @@ jobs:
       # kvm: arm runners have none. qemu falls back to emulation by itself; only
       # nix's feature gate refuses to start the test.
       - &nix
-        uses: NixOS/nix-installer-action@a327cb1833c3e1477682d112e58a40b219d22b78 # v1.1.1
+        uses: NixOS/nix-installer-action@v1.1.1
         with:
           extra-conf: |
             connect-timeout = 5
@@ -57,7 +57,7 @@ jobs:
             access-tokens = github.com=${{ github.token }}
             ${{ env.PUBLISH == 'true' && env.TS_CLIENT_ID != '' && 'extra-substituters = http://tsnixcache?priority=30' || '' }}
             extra-trusted-public-keys = tsnixcache:Chid5Mll6U8ZUCio/j4KqxgtIeqPxH8Duqpz96TU4Es=
-      - uses: Mic92/hestia@3810628b712e04690a9b526954d6036ed3240410 # v3.2.0
+      - uses: Mic92/hestia@v3.2.0
         with:
           version: v3.2.0
           upstream-cache-filter: true
@@ -92,7 +92,7 @@ jobs:
           EOF
           chmod +x "$RUNNER_TEMP/eval-jobs"
       - id: matrix
-        uses: Mic92/hestia/matrix@3810628b712e04690a9b526954d6036ed3240410 # v3.2.0
+        uses: Mic92/hestia/matrix@v3.2.0
         with:
           flake: "."
           nix-eval-jobs: ${{ runner.temp }}/eval-jobs
@@ -109,7 +109,7 @@ jobs:
             nix copy --stdin --quiet --to "file://$RUNNER_TEMP/drvs?compression=none"
           tar -C "$RUNNER_TEMP" -c drvs | zstd -q > "$RUNNER_TEMP/drvs.tar.zst"
       - if: steps.matrix.outputs.any-jobs == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: drvs
           path: ${{ runner.temp }}/drvs.tar.zst
@@ -134,11 +134,11 @@ jobs:
     steps:
       - *tailnet
       - *nix
-      - uses: Mic92/hestia@3810628b712e04690a9b526954d6036ed3240410 # v3.2.0
+      - uses: Mic92/hestia@v3.2.0
         with:
           version: v3.2.0
           upstream-cache-filter: true
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: drvs
           path: ${{ runner.temp }}
