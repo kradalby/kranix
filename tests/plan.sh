@@ -4,15 +4,21 @@
 # usage: plan.sh path/to/flake.yml
 set -euo pipefail
 
-export RUNNER_TEMP GITHUB_OUTPUT MATRIX TS_CLIENT_ID=id CACHED= UNSEEN= FETCHED=
+export RUNNER_TEMP GITHUB_OUTPUT GITHUB_STEP_SUMMARY MATRIX TS_CLIENT_ID=id CACHED= UNSEEN= FETCHED=
 RUNNER_TEMP=$(mktemp -d)
 GITHUB_OUTPUT=$RUNNER_TEMP/output
+GITHUB_STEP_SUMMARY=$RUNNER_TEMP/summary
 yq -r '.jobs.eval.steps[] | select(.id == "rows").run' "$1" >"$RUNNER_TEMP/step"
-yq -r '.jobs.eval.steps[] | select(.name == "Write evaluator").run' "$1" >"$RUNNER_TEMP/evaluator"
+yq -r '.jobs.eval.steps[] | select(.name == "Write selector").run' "$1" >"$RUNNER_TEMP/selector"
+yq -r '.jobs.eval.steps[] | select(.name == "Evaluate").run' "$1" >"$RUNNER_TEMP/evaluate"
 yq -r '.jobs.result.steps[0].run' "$1" >"$RUNNER_TEMP/result"
 
 mkdir "$RUNNER_TEMP/bin"
-printf '#!%s\ncat "$RUNNER_TEMP/show"\n' "$BASH" >"$RUNNER_TEMP/bin/nix"
+cat >"$RUNNER_TEMP/bin/nix" <<EOF
+#!$BASH
+[ "\$1" != run ] || { cat "$RUNNER_TEMP/evaluated"; exit; }
+cat "$RUNNER_TEMP/show"
+EOF
 # The dry run also finds what is in UNSEEN, which nix-eval-jobs did not, and can
 # fetch the output named in FETCHED.
 cat >"$RUNNER_TEMP/bin/nix-store" <<EOF
@@ -201,10 +207,21 @@ fails "a cache that breaks off" "tsnixcache answered 200/curl-18" plan "$tool_jo
 CACHED=
 
 # systems INPUT WANT: the selector gets the input as single-spaced words
-systems() { SYSTEMS=$1 run evaluator && grep -qF "(split \" +\" \"$2\")" "$RUNNER_TEMP/select.nix"; }
+systems() { SYSTEMS=$1 run selector && grep -qF "(split \" +\" \"$2\")" "$RUNNER_TEMP/select.nix"; }
 passes "no systems" systems "" ""
 passes "systems with other whitespace" systems $'aarch64-linux\taarch64-darwin \n' "$l $m"
 fails "a typo in systems" "unknown system" systems aarch64-linuz ""
+
+# evaluate JOBS: the step sees these lines from nix-eval-jobs
+evaluate() { echo "$1" >"$RUNNER_TEMP/evaluated"; KRANIX=kranix run evaluate; }
+passes "outputs that evaluate" evaluate "$tool_job"
+passes "a flake without outputs" evaluate ""
+fails "an output that does not evaluate" "::error title=Does not evaluate::checks.a%0A100%25%0Abad" \
+  evaluate "$tool_job"$'\n''{"attr": "checks.a", "error": "\u001b[31m100%\u001b[0m\nbad"}'
+
+: >"$GITHUB_STEP_SUMMARY"
+passes "a plan to sum up" plan "$(job packages.$l.image $l image)" "" >/dev/null
+passes "the summary names the build" grep -qF "| packages.aarch64-linux.image | ubuntu-24.04-arm | image |" "$GITHUB_STEP_SUMMARY"
 
 # result EVAL LINUX-PLAN LINUX MAC-PLAN MAC
 result() {

@@ -138,9 +138,7 @@ jobs:
           # Derivations travel in the artifact below, so do not fill the cache
           # with them too.
           read-only: true
-      # hestia splits the evaluator command on whitespace, so the selector needs
-      # a wrapper.
-      - name: Write evaluator
+      - name: Write selector
         env:
           SYSTEMS: ${{ inputs.systems }}
         run: |
@@ -178,12 +176,19 @@ jobs:
             esac
           done
           sed -i "s/@systems@/${systems[*]}/" "$RUNNER_TEMP/select.nix"
-          cat > "$RUNNER_TEMP/eval-jobs" <<'EOF'
-          #!/usr/bin/env bash
-          set -o pipefail
+      # Not inside hestia: it stays silent until the last output is done.
+      - name: Evaluate
+        run: |
           nix run --inputs-from "$KRANIX" nixpkgs#nix-eval-jobs -- --workers 4 --max-memory-size 3072 \
-            --select "$(cat "$RUNNER_TEMP/select.nix")" "$@" | tee "$RUNNER_TEMP/jobs.jsonl"
-          EOF
+            --select "$(cat "$RUNNER_TEMP/select.nix")" --flake . --check-cache-status --meta --force-recurse |
+            tee "$RUNNER_TEMP/jobs.jsonl" |
+            jq --unbuffered -r '
+              if .error then
+                (.error | gsub("\u001b\\[[0-9;]*m"; "") | gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A")) as $error |
+                "::error title=Does not evaluate::\(.attr)%0A\($error)"
+              else "\(if .isCached then "cached " else "missing" end) \(.attr)" end'
+          jq -es 'all(.error | not)' "$RUNNER_TEMP/jobs.jsonl" > /dev/null
+          printf '#!/usr/bin/env bash\ncat "$RUNNER_TEMP/jobs.jsonl"\n' > "$RUNNER_TEMP/eval-jobs"
           chmod +x "$RUNNER_TEMP/eval-jobs"
       - id: matrix
         uses: Mic92/hestia/matrix@v3.2.0
@@ -305,6 +310,15 @@ jobs:
           ' > plan
           tee -a "$GITHUB_OUTPUT" < plan
           jq -r '.[] | select(.left) | "left to the Mac that uses it: " + .drv' drvs.json
+          {
+            jq -rs '"\(length) outputs, \(map(select(.isCached)) | length) found in a cache.\n"' jobs.jsonl
+            sed 's/^[a-z]*=//; /^none$/d' plan | jq -rs '
+              map(.include[]) | if . == [] then "Nothing to build." else
+                "| Job | Runner | Builds |", "| --- | --- | --- |",
+                (.[] | (.installables | split(" ") | map(ltrimstr("/nix/store/") | sub("^[0-9a-z]{32}-"; "") | rtrimstr(".drv^*"))) as $builds |
+                  "| \(.name) | \(.os) | \($builds[:5] | join(", "))\(if ($builds | length) > 5 then " and \(($builds | length) - 5) more" else "" end) |")
+              end'
+          } >> "$GITHUB_STEP_SUMMARY"
       # Not hestia's own derivation hand-over: it deduplicates against packs
       # GitHub has evicted, so builds in a quiet repo cannot fetch them
       # (Mic92/hestia#196). As a plain cache, a miss only costs a rebuild.
