@@ -11,12 +11,14 @@ GITHUB_STEP_SUMMARY=$RUNNER_TEMP/summary
 yq -r '.jobs.eval.steps[] | select(.id == "rows").run' "$1" >"$RUNNER_TEMP/step"
 yq -r '.jobs.eval.steps[] | select(.name == "Write selector").run' "$1" >"$RUNNER_TEMP/selector"
 yq -r '.jobs.eval.steps[] | select(.name == "Evaluate").run' "$1" >"$RUNNER_TEMP/evaluate"
+yq -r '.jobs.eval.steps[] | select(.name == "Look for the outputs in the caches").run' "$1" >"$RUNNER_TEMP/look"
 yq -r '.jobs.result.steps[0].run' "$1" >"$RUNNER_TEMP/result"
 
 mkdir "$RUNNER_TEMP/bin"
 cat >"$RUNNER_TEMP/bin/nix" <<EOF
 #!$BASH
 [ "\$1" != run ] || { cat "$RUNNER_TEMP/evaluated"; exit; }
+[ "\$1" != config ] || { echo "http://tsnixcache?priority=35"; exit; }
 cat "$RUNNER_TEMP/show"
 EOF
 # The dry run also finds what is in UNSEEN, which nix-eval-jobs did not, and can
@@ -24,6 +26,11 @@ EOF
 cat >"$RUNNER_TEMP/bin/nix-store" <<EOF
 #!$BASH
 [ "\$UNSEEN" != broken ] || { echo "error: no daemon" >&2; exit 1; }
+if [ "\$UNSEEN" = flaky ] && [ ! -e "$RUNNER_TEMP/asked" ]; then
+  touch "$RUNNER_TEMP/asked"
+  printf 'error: unable to download x\ndon'"'"'t know how to build these paths:\n' >&2
+  exit 0
+fi
 shift 2
 { echo "these derivations will be built:"
   for root; do
@@ -31,7 +38,7 @@ shift 2
       jq -r --arg root "\$root" 'select(.drvPath == \$root) | "  " + (.drvPath, .neededBuilds[])' "$RUNNER_TEMP/jobs.jsonl"
   done
   [ "\$UNSEEN" != dangling ] || { echo "don't know how to build these paths:"; echo "  /nix/store/dangling"; exit 0; }
-  [ -z "\$UNSEEN" ] || echo "  /nix/store/\$UNSEEN.drv"
+  [ -z "\$UNSEEN" ] || [ "\$UNSEEN" = flaky ] || echo "  /nix/store/\$UNSEEN.drv"
   echo "these paths will be fetched:"
   echo "  /nix/store/bash"; } >&2
 EOF
@@ -187,6 +194,8 @@ UNSEEN=broken
 fails "a dry run that fails" "no daemon" plan "$tool_job" "$tool_drv"
 UNSEEN=dangling
 fails "a cache with a path that needs a lost one" "don't know how to build" plan "$tool_job" "$tool_drv"
+UNSEEN=flaky
+expect "a cache that answers the second time" $'linux none\nmac macos-15 aarch64-darwin: tool' "$tool_job" "$tool_drv"
 UNSEEN=
 FETCHED=tool
 expect "an output that another cache has needs no runner" "$none" "$(job packages.$m.tool $m tool)" ""
@@ -218,6 +227,19 @@ passes "outputs that evaluate" evaluate "$tool_job"
 passes "a flake without outputs" evaluate ""
 fails "an output that does not evaluate" "::error title=Does not evaluate::checks.a%0A100%25%0Abad" \
   evaluate "$tool_job"$'\n''{"attr": "checks.a", "error": "\u001b[31m100%\u001b[0m\nbad"}'
+
+# look OUTPUTS WANT: isCached of a job with these outputs
+look() {
+  jq -nc --argjson outputs "$1" '{attr: "a", outputs: $outputs}' >"$RUNNER_TEMP/jobs.jsonl"
+  run look >/dev/null && [ "$(jq .isCached "$RUNNER_TEMP/jobs.jsonl")" = "$2" ]
+}
+CACHED="tool lib"
+passes "all outputs in a cache" look '{"out": "/nix/store/tool-out", "doc": "/nix/store/lib-doc"}' true
+passes "one output missing" look '{"out": "/nix/store/tool-out", "doc": "/nix/store/other-doc"}' false
+passes "an output without a path" look '{"out": null}' false
+CACHED=down
+passes "no answer is a miss" look '{"out": "/nix/store/tool-out"}' false
+CACHED=
 
 : >"$GITHUB_STEP_SUMMARY"
 passes "a plan to sum up" plan "$(job packages.$l.image $l image)" "" >/dev/null
