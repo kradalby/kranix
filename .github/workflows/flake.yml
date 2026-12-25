@@ -4,17 +4,34 @@ name: flake
 
 on:
   workflow_call:
+    inputs:
+      systems:
+        description: Only build outputs of these systems, space separated. Default is all.
+        type: string
+        default: ""
+      nix-conf:
+        description: Extra nix.conf lines, for example another binary cache.
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
+# On the default branch a running build finishes, and only the newest push waits.
+# Cancelling there would starve tsnixcache whenever pushes come fast.
 concurrency:
-  group: flake-${{ github.workflow }}-${{ github.head_ref || github.run_id }}
-  cancel-in-progress: true
+  group: flake-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# An explicit bash also sets pipefail; the default shell does not.
+defaults:
+  run:
+    shell: bash
 
 env:
-  # Default-branch pushes only: whatever tsnixcache holds, the fleet trusts.
-  PUBLISH: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+  # Pushes to main only: whatever tsnixcache holds, the fleet trusts. Tailscale
+  # checks for `main` by name.
+  PUBLISH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
   # Pushes may write to tsnixcache, our own pull requests only read. Forks and
   # dependabot get no OIDC token, so they build on hestia alone.
   #
@@ -22,7 +39,7 @@ env:
   # Tailscale checks the event too, so editing this grants nothing. An empty id
   # skips tsnixcache.
   TS_CLIENT_ID: >-
-    ${{ github.event_name == 'push' && 'TBP7tFZgn391CNTRL-kQxQHkFcx121CNTRL'
+    ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'TBP7tFZgn391CNTRL-kQxQHkFcx121CNTRL'
     || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]') && 'TBP7tFZgn391CNTRL-kKKaWHHwX911CNTRL'
     || '' }}
   TS_AUDIENCE: >-
@@ -40,9 +57,12 @@ jobs:
       id-token: write
     outputs:
       matrix: ${{ steps.rows.outputs.matrix }}
-      any-jobs: ${{ steps.rows.outputs.any-jobs }}
+      linux: ${{ steps.rows.outputs.linux }}
+      mac: ${{ steps.rows.outputs.mac }}
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       # Before nix: tsnixcache is reachable on the tailnet only.
       - &tailnet
         name: Join tailnet
@@ -53,6 +73,7 @@ jobs:
           audience: ${{ env.TS_AUDIENCE }}
           tags: ${{ env.TS_TAG }}
       # access-tokens: unauthenticated GitHub API calls are rate limited per IP.
+      # Only evaluation makes any, and builds should not see a token.
       #
       # priority: after hestia (30), which sits next to the runner, and before
       # cache.nixos.org (40).
@@ -66,42 +87,62 @@ jobs:
             connect-timeout = 5
             fallback = true
             extra-system-features = kvm
-            access-tokens = github.com=${{ github.token }}
+            ${{ github.job == 'eval' && format('access-tokens = github.com={0}', github.token) || '' }}
             ${{ env.TS_CLIENT_ID != '' && 'extra-substituters = http://tsnixcache?priority=35' || '' }}
             extra-trusted-public-keys = tsnixcache:Chid5Mll6U8ZUCio/j4KqxgtIeqPxH8Duqpz96TU4Es=
+            ${{ inputs.nix-conf }}
       - uses: Mic92/hestia@v3.2.0
         with:
           version: v3.2.0
-          upstream-cache-filter: true
+          # Derivations travel in the artifact below, so do not fill the cache
+          # with them too.
+          read-only: true
+      # When publishing, substitute from signed caches only. Any workflow on main
+      # can write to the Actions cache, and the fleet trusts what gets published.
+      - &signed
+        name: Leave the Actions cache out when publishing
+        if: env.PUBLISH == 'true'
+        run: |
+          signed=$(nix config show substituters | tr ' ' '\n' | grep -v '^http://127\.0\.0\.1' | paste -sd ' ')
+          echo "NIX_CONFIG=substituters = $signed" >> "$GITHUB_ENV"
       # hestia splits the evaluator command on whitespace, so the selector needs
       # a wrapper.
-      #
-      # When publishing, hestia is left out of the cache check: an output that
-      # only it holds still gets a job, which fetches it and uploads it.
       - name: Write evaluator
+        env:
+          SYSTEMS: ${{ inputs.systems }}
         run: |
           cat > "$RUNNER_TEMP/select.nix" <<'EOF'
           { outputs, ... }:
           let
-            toplevel = _: c: c.config.system.build.toplevel or c.system;
-            pick = name: f: if outputs ? ${name} then { ${name} = f outputs.${name}; } else { };
-            # No runner, and nixpkgs dropped it.
-            perSystem = s: removeAttrs s [ "x86_64-darwin" ];
+            inherit (builtins) attrNames elem filter isString mapAttrs split;
+            systems = filter (s: isString s && s != "") (split " +" "@systems@");
+            wanted = s: systems == [ ] || elem s systems;
+            keep = f: s: removeAttrs s (filter (n: !f n s.${n}) (attrNames s));
+            # nix-eval-jobs skips what is not a derivation, so a broken check
+            # would pass without a word.
+            drv = path: d: if d.type or null == "derivation" then d else throw "${path} is not a derivation";
+            # Not x86_64-darwin: no runner, and nixpkgs dropped it.
+            perSystem = name: s:
+              mapAttrs (sys: mapAttrs (n: drv "${name}.${sys}.${n}"))
+                (keep (sys: _: sys != "x86_64-darwin" && wanted sys) s);
+            hosts = f: name: s:
+              mapAttrs (n: c: drv "${name}.${n}" (f c))
+                (keep (_: c: systems == [ ] || wanted c.pkgs.stdenv.hostPlatform.system) s);
+            pick = name: f: if outputs ? ${name} then { ${name} = f name outputs.${name}; } else { };
           in
           pick "checks" perSystem
           // pick "packages" perSystem
           // pick "devShells" perSystem
-          // pick "nixosConfigurations" (builtins.mapAttrs toplevel)
-          // pick "darwinConfigurations" (builtins.mapAttrs toplevel)
+          // pick "nixosConfigurations" (hosts (c: c.config.system.build.toplevel))
+          // pick "darwinConfigurations" (hosts (c: c.system))
+          // pick "homeConfigurations" (hosts (c: c.activationPackage))
           EOF
+          sed -i "s/@systems@/$SYSTEMS/" "$RUNNER_TEMP/select.nix"
           cat > "$RUNNER_TEMP/eval-jobs" <<'EOF'
           #!/usr/bin/env bash
           set -o pipefail
-          args=(--workers 4 --max-memory-size 3072 --select "$(cat "$RUNNER_TEMP/select.nix")")
-          if [ "$PUBLISH" = true ] && [ -n "$TS_CLIENT_ID" ]; then
-            args+=(--option substituters "http://tsnixcache https://cache.nixos.org")
-          fi
-          nix run nixpkgs#nix-eval-jobs -- "${args[@]}" "$@" | tee "$RUNNER_TEMP/jobs.jsonl"
+          nix run nixpkgs#nix-eval-jobs -- --workers 4 --max-memory-size 3072 \
+            --select "$(cat "$RUNNER_TEMP/select.nix")" "$@" | tee "$RUNNER_TEMP/jobs.jsonl"
           EOF
           chmod +x "$RUNNER_TEMP/eval-jobs"
       - id: matrix
@@ -109,84 +150,113 @@ jobs:
         with:
           flake: "."
           nix-eval-jobs: ${{ runner.temp }}/eval-jobs
-          runner-map: aarch64-darwin=macos-15
-      # An account gets five Macs at once, so start one per repo, and only for
-      # work that needs it. preferLocalBuild marks what is cheaper to build than
-      # to fetch: config files, symlink trees, a darwin system itself. The Mac
-      # that uses them builds them in seconds, and evaluation has checked them
-      # here. What remains goes to a runner of its own system, so the Linux image
-      # inside a darwin system builds on Linux. Checks always run.
+      # Macs are scarce: an account gets five at once. So one per repo, and only
+      # for work that needs it.
+      #
+      # preferLocalBuild marks what is cheaper to build than to fetch: config
+      # files, symlink trees, a darwin system itself. The Mac that uses them
+      # builds them in seconds. Checks always run.
+      #
+      # Missing Linux builds inside a darwin system, like a VM image, go to Linux.
+      #
+      # On arm, checks and shells share a runner, because they share most of their
+      # dependencies and would each build them.
       - id: rows
-        name: Use a Mac only for real Mac builds
+        name: Plan runners
         env:
           MATRIX: ${{ steps.matrix.outputs.matrix }}
         run: |
           cd "$RUNNER_TEMP"
           jq --slurpfile jobs jobs.jsonl '
-            [.include[] | select(.system == "aarch64-darwin") | .installables | split(" ")[] | rtrimstr("^*")] as $drvs |
-            [$jobs[] | select(.drvPath | IN($drvs[]))] |
-            ([.[] | select(.attr | startswith("checks.")) | .drvPath] | unique) as $checks |
-            {checks: $checks, rest: ([.[] | select(.drvPath | IN($checks[]) | not) | .drvPath, .neededBuilds[]?] | unique)}
-          ' <<< "$MATRIX" > mac.json
-          jq -r '.rest[]' mac.json | xargs -r nix derivation show | jq -s '
-            [.[] | (.derivations // .) | to_entries[] | {
+            [.include[] | select(.system == "aarch64-darwin") | .installables | split(" ")[] | rtrimstr("^*")] as $missing |
+            [$jobs[] | select(.drvPath | IN($missing[]))] |
+            {
+              checks: (map(select(.attr | startswith("checks.")) | .drvPath) | unique),
+              inspect: (map(.drvPath, .neededBuilds[]) | unique)
+            }' <<< "$MATRIX" > mac.json
+          jq -r '.inspect[]' mac.json | xargs -r nix derivation show | jq -s '
+            map((.derivations // .) | to_entries[] | {
               drv: ("/nix/store/" + (.key | ltrimstr("/nix/store/"))),
               system: .value.system,
-              local: ((.value.env.preferLocalBuild // .value.structuredAttrs.preferLocalBuild) | IN("1", true))
-            }]' > drvs.json
-          jq -r '"left to the Mac that uses it: " + (.[] | select(.local) | .drv)' drvs.json
-          jq -r --slurpfile mac mac.json --slurpfile drvs drvs.json '
-            {"aarch64-darwin": "macos-15", "aarch64-linux": "ubuntu-24.04-arm", "x86_64-linux": "ubuntu-24.04"} as $os |
-            ($mac[0].checks | map({drv: ., system: "aarch64-darwin"})) + ($drvs[0] | map(select(.local | not))) |
-            group_by(.system) | map(select($os[.[0].system]) | {
-              name: (.[0].system + if .[0].system == "aarch64-darwin" then "" else " for aarch64-darwin" end),
-              system: .[0].system, os: $os[.[0].system],
-              installables: (map(.drv + "^*") | join(" "))
-            }) as $rows |
-            ($matrix.include | map(select(.system != "aarch64-darwin"))) + $rows |
-            "matrix=" + ({include: .} | tojson), "any-jobs=\(. != [])"
-          ' -n --argjson matrix "$MATRIX" >> "$GITHUB_OUTPUT"
+              cheap: ((.value.env.preferLocalBuild // .value.structuredAttrs.preferLocalBuild) | IN("1", true))
+            })' > drvs.json
+          jq -n -r --slurpfile mac mac.json --slurpfile drvs drvs.json --slurpfile matrix <(echo "$MATRIX") '
+            {
+              "x86_64-linux": "ubuntu-24.04",
+              "aarch64-linux": "ubuntu-24.04-arm",
+              "aarch64-darwin": "macos-15"
+            } as $os |
+            def row($name): {
+              name: $name, os: $os[.[0].system],
+              installables: (map(.drvs[]) | unique | map(. + "^*") | join(" "))
+            };
+            $mac[0] as $mac | $drvs[0] as $drvs |
+            if ($drvs | length) != ($mac.inspect | length) then error("not every derivation was inspected") else . end |
+
+            ($matrix[0].include | map(select(.system != "aarch64-darwin") |
+              {name, system, drvs: (.installables | split(" ") | map(rtrimstr("^*")))})) as $native |
+            ($native | map(.drvs[])) as $planned |
+            ($drvs | map(
+              # nix builds these itself, on any system
+              select(.system != "builtin") |
+              select((.system == "aarch64-darwin" and .cheap and (.drv | IN($mac.checks[]) | not)) | not) |
+              select(.drv | IN($planned[]) | not) |
+              if $os[.system] then {system, drvs: [.drv]} else error("no runner for \(.system): \(.drv)") end
+            )) as $found |
+
+            ($native | map(select(.system == "aarch64-linux" and (.name | test("^(checks|devShells)\\.")))) ) as $shared |
+            {
+              linux: (
+                ($native - $shared | map([.] | row(.[0].name))) +
+                ($shared + ($found | map(select(.system != "aarch64-darwin"))) | group_by(.system) | map(row(.[0].system)))
+              ),
+              mac: ($found | map(select(.system == "aarch64-darwin")) | if . == [] then [] else [row("aarch64-darwin")] end)
+            } | to_entries[] | "\(.key)=" + (if .value == [] then "" else {include: .value} | tojson end)
+          ' > plan
+          cat plan >> "$GITHUB_OUTPUT"
+          jq -r '.[] | select(.cheap and .system == "aarch64-darwin") | "left to the Mac that uses it: " + .drv' drvs.json
       # Not hestia's own derivation hand-over: it deduplicates against packs
       # GitHub has evicted, so builds in a quiet repo cannot fetch them
       # (Mic92/hestia#196). As a plain cache, a miss only costs a rebuild.
       - name: Export derivations
-        if: steps.rows.outputs.any-jobs == 'true'
-        env:
-          MATRIX: ${{ steps.rows.outputs.matrix }}
+        if: steps.rows.outputs.linux != '' || steps.rows.outputs.mac != ''
         run: |
-          jq -r '.include[].installables | split(" ")[] | rtrimstr("^*")' <<< "$MATRIX" |
+          sed 's/^[a-z]*=//' "$RUNNER_TEMP/plan" | jq -r '.include[].installables | split(" ")[] | rtrimstr("^*")' |
             nix copy --stdin --quiet --to "file://$RUNNER_TEMP/drvs?compression=none"
           tar -C "$RUNNER_TEMP" -c drvs | zstd -q > "$RUNNER_TEMP/drvs.tar.zst"
-      - if: steps.rows.outputs.any-jobs == 'true'
+      - if: steps.rows.outputs.linux != '' || steps.rows.outputs.mac != ''
         uses: actions/upload-artifact@v7.0.2
         with:
           name: drvs
           path: ${{ runner.temp }}/drvs.tar.zst
           compression-level: 0
-          retention-days: 1
+          # Failed jobs can be rerun for this long.
+          retention-days: 7
 
-  build:
+  linux:
     needs: eval
-    if: needs.eval.outputs.any-jobs == 'true'
+    if: needs.eval.outputs.linux != ''
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
-    permissions:
+    # A cold Raspberry Pi kernel takes over two hours.
+    timeout-minutes: 180
+    permissions: &permissions
       contents: read
       actions: read
       id-token: write
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.eval.outputs.matrix) }}
-    env:
+      matrix: ${{ fromJSON(needs.eval.outputs.linux) }}
+    env: &build-env
       INSTALLABLES: ${{ matrix.installables }}
-    steps:
+    steps: &build
       - *tailnet
       - *nix
       - uses: Mic92/hestia@v3.2.0
         with:
           version: v3.2.0
           upstream-cache-filter: true
+      - *signed
       - uses: actions/download-artifact@v8.0.2
         with:
           name: drvs
@@ -196,26 +266,48 @@ jobs:
           zstd -dc "$RUNNER_TEMP/drvs.tar.zst" | tar -C "$RUNNER_TEMP" -x
           read -ra installables <<< "$INSTALLABLES"
           nix copy --quiet --no-check-sigs --from "file://$RUNNER_TEMP/drvs" "${installables[@]%^\*}"
-      # A grouped row holds several installables.
+          rm -r "$RUNNER_TEMP/drvs" "$RUNNER_TEMP/drvs.tar.zst"
       - name: Build
         run: |
           read -ra installables <<< "$INSTALLABLES"
-          nix build -L --keep-going --no-link --print-out-paths "${installables[@]}" > "$RUNNER_TEMP/paths"
+          nix build -L --keep-going --no-link "${installables[@]}"
+      # After a failure too, so the next run only repeats what failed.
       - name: Upload to tsnixcache
-        if: env.PUBLISH == 'true' && env.TS_CLIENT_ID != ''
-        run: nix copy --to 'http://tsnixcache?compression=zstd' --stdin < "$RUNNER_TEMP/paths"
+        if: ${{ !cancelled() && env.PUBLISH == 'true' }}
+        run: |
+          read -ra installables <<< "$INSTALLABLES"
+          for i in "${installables[@]}"; do
+            nix path-info "$i" 2>/dev/null || echo "not built: $i" >&2
+          done | nix copy --to 'http://tsnixcache?compression=zstd' --stdin
+
+  # After Linux: a Mac cannot build the Linux parts it may need, and a commit
+  # that fails on Linux should not cost one.
+  mac:
+    needs: [eval, linux]
+    if: ${{ !cancelled() && needs.eval.outputs.mac != '' && needs.linux.result != 'failure' }}
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    permissions: *permissions
+    strategy:
+      matrix: ${{ fromJSON(needs.eval.outputs.mac) }}
+    env: *build-env
+    steps: *build
 
   # Fixed name to require in branch rules; matrix job names change.
   result:
-    needs: [eval, build]
+    needs: [eval, linux, mac]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
     steps:
       - env:
-          EVAL: ${{ needs.eval.result }}
-          BUILD: ${{ needs.build.result }}
+          NEEDS: ${{ toJSON(needs) }}
         run: |
-          echo "eval: $EVAL, build: $BUILD"
-          [ "$EVAL" = success ] && { [ "$BUILD" = success ] || [ "$BUILD" = skipped ]; }
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          jq -e '
+            .eval.result == "success" and
+            (.linux.result == if .eval.outputs.linux then "success" else "skipped" end) and
+            (.mac.result == if .eval.outputs.mac then "success" else "skipped" end)
+          ' <<< "$NEEDS"
