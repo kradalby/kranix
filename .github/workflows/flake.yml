@@ -199,23 +199,30 @@ jobs:
             {
               arm: ($arm | map(.drvPath, .neededBuilds[]) | unique),
               checks: (map(select(.attr | startswith("checks.")) | .drvPath) | unique),
+              roots: (map(.drvPath) | unique),
               inspect: (map(.drvPath, .neededBuilds[]) | unique)
             }' <<< "$MATRIX" > mac.json
+          # A fixed-output derivation has its output path in env only.
           jq -r '.inspect[]' mac.json | xargs -r nix derivation show | jq -s --slurpfile mac mac.json '
+            def store: "/nix/store/" + ltrimstr("/nix/store/");
             map((.derivations // .) | to_entries[] | .value as $drv | {
-              drv: ("/nix/store/" + (.key | ltrimstr("/nix/store/"))),
+              drv: (.key | store),
               system: $drv.system,
-              outputs: [$drv.outputs[].path // empty | "/nix/store/" + ltrimstr("/nix/store/")]
+              inputs: (($drv.inputs.drvs // $drv.inputDrvs) | with_entries(.key |= store | .value |= .outputs)),
+              outputs: ($drv.outputs | with_entries(.value = (.value.path // $drv.env[.key] // "unknown" | store)))
             } | .left = (
               .system == "aarch64-darwin" and (.drv | IN($mac[0].checks[]) | not)
               and (($drv.env.preferLocalBuild // $drv.structuredAttrs.preferLocalBuild) | IN("1", true))
             ))' > drvs.json
           # nix-eval-jobs takes any error from a cache for a miss, so ask again
-          # before starting a runner. Here an error fails the step.
-          jq -r --arg tailnet "$TS_CLIENT_ID" '.[] | select($tailnet != "" and (.left | not)) | .outputs[]' drvs.json |
+          # before starting a runner. Here an error fails the step. HEAD, because a
+          # GET makes tsnixcache compress the whole path.
+          jq -r --arg tailnet "$TS_CLIENT_ID" '
+            [.[] | select($tailnet != "" and .system != "builtin" and (.left | not)) | .outputs[]] | unique[]' drvs.json |
             while read -r out; do
               hash=${out#/nix/store/}
-              status=$(curl -s --retry 3 --max-time 60 -o /dev/null -w '%{http_code}' "http://tsnixcache/${hash%%-*}.narinfo") || true
+              status=$(curl -sS --head --retry 3 --max-time 60 -o /dev/null -w '%{http_code}' "http://tsnixcache/${hash%%-*}.narinfo") ||
+                status="$status, curl error $?"
               case $status in
                 200) echo "$out" ;;
                 404) ;;
@@ -240,11 +247,20 @@ jobs:
             ($matrix[0].include | map(select(.system != "aarch64-darwin") |
               {name, system, drvs: (.installables | split(" ") | map(rtrimstr("^*")))})) as $native |
             ($native | map(.drvs[])) as $planned |
-            ($drvs | map(
+
+            # From the outputs down, as nix does: stop where a cache has what is
+            # asked for, so what only that build needed is not built either.
+            ($drvs | map({(.drv): .}) | add // {}) as $by |
+            def missing($names): .left or any(.outputs[$names[]]; IN($cached[]) | not);
+            def walk_down:
+              reduce (to_entries[] | .value as $names | $by[.key] | select(missing($names)) | .inputs | to_entries[]
+                | select($by[.key])) as $input (.; .[$input.key] |= (. + $input.value | unique)) as $next |
+              if $next == . then . else $next | walk_down end;
+            ($mac.roots | map({(.): ($by[.].outputs | keys)}) | add // {} | walk_down) as $wanted |
+            ($wanted | to_entries | map(.value as $names | $by[.key] | select(missing($names)) |
               # nix builds these itself, on any system
               select(.system != "builtin") |
               select(.left | not) |
-              select(.outputs == [] or any(.outputs[]; IN($cached[]) | not)) |
               select(.drv | IN($planned[]) | not) |
               {system, drvs: [.drv]}
             )) as $found |

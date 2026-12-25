@@ -13,10 +13,12 @@ yq -r '.jobs.result.steps[0].run' "$1" >"$RUNNER_TEMP/result"
 
 mkdir "$RUNNER_TEMP/bin"
 printf '#!%s\ncat "$RUNNER_TEMP/show"\n' "$BASH" >"$RUNNER_TEMP/bin/nix"
-# tsnixcache holds the outputs named in CACHED, or is down.
+# tsnixcache holds the outputs named in CACHED. It can be down, or break off.
 cat >"$RUNNER_TEMP/bin/curl" <<EOF
 #!$BASH
 [ "\$CACHED" != down ] || { printf 000; exit 7; }
+[ "\$CACHED" != broken ] || { printf 200; exit 18; }
+[[ " \$* " = *" --head "* ]] || { echo "not a HEAD request" >&2; exit 2; }
 name=\${!#}
 name=\${name#http://tsnixcache/}
 [[ " \$CACHED " = *" \${name%.narinfo} "* ]] && printf 200 || printf 404
@@ -32,12 +34,16 @@ job() {
   }' --args "$@"
 }
 
-# drv NAME SYSTEM [cheap]: one derivation as nix shows it
+# drv NAME SYSTEM real|cheap|fetch [INPUT[:OUTPUT]...]: one derivation as nix shows
+# it. "fetch" is a fixed-output one, which has no path in its outputs. A library
+# has a doc output as well.
 drv() {
-  jq -nc '{($ARGS.positional[0] + ".drv"): {
-    system: $ARGS.positional[1],
-    outputs: {out: {path: ($ARGS.positional[0] + "-out")}},
-    env: (if $ARGS.positional[2] then {preferLocalBuild: "1"} else {} end)
+  jq -nc '$ARGS.positional as [$name, $system, $kind] | {($name + ".drv"): {
+    system: $system,
+    inputs: {drvs: ($ARGS.positional[3:] | map(split(":") | {(.[0] + ".drv"): {outputs: [.[1] // "out"]}}) | add // {})},
+    outputs: (if $kind == "fetch" then {out: {hash: "sha256-", method: "flat"}} else
+      {out: {path: ($name + "-out")}} + if $name == "lib" then {doc: {path: "libdoc-doc"}} else {} end end),
+    env: ({out: "/nix/store/\($name)-out"} + if $kind == "cheap" then {preferLocalBuild: "1"} else {} end)
   }}' --args "$@"
 }
 
@@ -90,11 +96,11 @@ none=$'linux none\nmac none'
 expect "nothing missing needs no runner" "$none" "" ""
 
 expect "a darwin system of config files needs no runner" "$none" \
-  "$(job darwinConfigurations.mac $m system etc)" "$(drv system $m cheap; drv etc $m cheap)"
+  "$(job darwinConfigurations.mac $m system etc)" "$(drv system $m cheap etc; drv etc $m cheap)"
 
 expect "a real mac build gets a mac, without the config files" \
   $'linux none\nmac macos-15 aarch64-darwin: tool' \
-  "$(job darwinConfigurations.mac $m system etc tool)" "$(drv system $m cheap; drv etc $m cheap; drv tool $m)"
+  "$(job darwinConfigurations.mac $m system etc tool)" "$(drv system $m cheap etc; drv etc $m cheap tool; drv tool $m real)"
 
 expect "a check runs even when it is cheap" \
   $'linux none\nmac macos-15 aarch64-darwin: fmt' \
@@ -102,15 +108,15 @@ expect "a check runs even when it is cheap" \
 
 expect "linux parts of a mac build go to linux, cheap or not" \
   $'linux ubuntu-24.04-arm aarch64-linux: image unit\nmac none' \
-  "$(job darwinConfigurations.mac $m system image unit)" "$(drv system $m cheap; drv image $l; drv unit $l cheap)"
+  "$(job darwinConfigurations.mac $m system image unit)" "$(drv system $m cheap image unit; drv image $l real; drv unit $l cheap)"
 
 expect "linux parts of a mac check are built too" \
   $'linux ubuntu-24.04-arm aarch64-linux: vm\nmac macos-15 aarch64-darwin: test' \
-  "$(job checks.$m.test $m test vm)" "$(drv test $m; drv vm $l)"
+  "$(job checks.$m.test $m test vm)" "$(drv test $m real vm; drv vm $l real)"
 
 expect "a build is planned once" \
   $'linux ubuntu-24.04-arm packages.aarch64-linux.image: image\nmac none' \
-  "$(job packages.$l.image $l image; job darwinConfigurations.mac $m system image)" "$(drv system $m cheap; drv image $l)"
+  "$(job packages.$l.image $l image; job darwinConfigurations.mac $m system image)" "$(drv system $m cheap image; drv image $l real)"
 
 expect "x86 outputs and hosts do not share a runner" \
   $'linux ubuntu-24.04-arm nixosConfigurations.pi: pi\nlinux ubuntu-24.04 checks.x86_64-linux.a: xa\nlinux ubuntu-24.04 checks.x86_64-linux.b: xb\nmac none' \
@@ -123,18 +129,35 @@ expect "arm checks, shells and the packages they need share a runner" \
     job checks.$l.lint $l lint elm; job devShells.$l.default $l shell; job packages.$l.sdcard $l sdcard)" ""
 
 fails "an unknown system inside a mac build" "no runner for riscv64-linux" \
-  plan "$(job darwinConfigurations.mac $m system odd)" "$(drv system $m cheap; drv odd riscv64-linux)"
+  plan "$(job darwinConfigurations.mac $m system odd)" "$(drv system $m cheap odd; drv odd riscv64-linux real)"
 fails "an output of an unknown system" "no runner for riscv64-linux" \
   plan "$(job packages.riscv64-linux.odd riscv64-linux odd)" ""
 fails "a derivation nobody could inspect" "not every derivation was inspected" \
   plan "$(job darwinConfigurations.mac $m system tool)" "$(drv system $m cheap)"
 
-CACHED=tool
-expect "a build that evaluation wrongly missed needs no runner" "$none" \
-  "$(job darwinConfigurations.mac $m system tool)" "$(drv system $m cheap; drv tool $m)"
+# Evaluation reports a miss when a cache fails to answer, so tsnixcache is asked again.
+tool_job=$(job darwinConfigurations.mac $m system tool)
+tool_drv=$(drv system $m cheap tool; drv tool $m real)
+CACHED="tool src"
+expect "a build that evaluation wrongly missed needs no runner" "$none" "$tool_job" "$tool_drv"
+expect "neither does a download" "$none" \
+  "$(job darwinConfigurations.mac $m system src)" "$(drv system $m cheap src; drv src $m fetch)"
+expect "nor what only a cached build needs" "$none" \
+  "$(job checks.$m.tool $m tool compiler vm)" "$(drv tool $m real compiler vm; drv compiler $m real; drv vm $l real)"
+expect "but what another build needs as well is built" \
+  $'linux none\nmac macos-15 aarch64-darwin: compiler test' \
+  "$(job checks.$m.tool $m tool compiler; job checks.$m.test $m test compiler)" \
+  "$(drv tool $m real compiler; drv test $m real compiler; drv compiler $m real)"
+CACHED=lib
+expect "an output nobody asks for may be missing" "$none" \
+  "$(job darwinConfigurations.mac $m system lib)" "$(drv system $m cheap lib; drv lib $m real)"
+expect "an output somebody asks for may not" \
+  $'linux none\nmac macos-15 aarch64-darwin: lib' \
+  "$(job darwinConfigurations.mac $m system lib)" "$(drv system $m cheap lib:doc; drv lib $m real)"
 CACHED=down
-fails "a cache that does not answer" "tsnixcache answered 000" \
-  plan "$(job darwinConfigurations.mac $m system tool)" "$(drv system $m cheap; drv tool $m)"
+fails "a cache that does not answer" "tsnixcache answered 000, curl error 7" plan "$tool_job" "$tool_drv"
+CACHED=broken
+fails "a cache that breaks off" "tsnixcache answered 200, curl error 18" plan "$tool_job" "$tool_drv"
 CACHED=
 
 # systems INPUT WANT: the selector gets the input as single-spaced words
