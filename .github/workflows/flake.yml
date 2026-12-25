@@ -1,0 +1,148 @@
+# Builds every output of the calling repo's flake, one job per derivation that
+# no cache holds. Outputs are discovered at run time, so callers never list them.
+name: flake
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flake-${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  # Default-branch pushes only: whatever tsnixcache holds, the fleet trusts, so
+  # pull requests build on hestia alone. The federated identity enforces it too.
+  PUBLISH: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+  # From tailscale/federated_ci.tf in infrastructure. Neither is a secret.
+  # Empty: tsnixcache is skipped.
+  TS_CLIENT_ID: ""
+  TS_AUDIENCE: ""
+
+jobs:
+  eval:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      any-jobs: ${{ steps.matrix.outputs.any-jobs }}
+      manifest-version: ${{ steps.matrix.outputs.manifest-version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Before nix: tsnixcache is reachable on the tailnet only.
+      - &tailnet
+        name: Join tailnet
+        if: env.PUBLISH == 'true' && env.TS_CLIENT_ID != ''
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+        with:
+          oauth-client-id: ${{ env.TS_CLIENT_ID }}
+          audience: ${{ env.TS_AUDIENCE }}
+          tags: tag:github-builder
+      # access-tokens: unauthenticated GitHub API calls are rate limited per IP.
+      - &nix
+        uses: NixOS/nix-installer-action@a327cb1833c3e1477682d112e58a40b219d22b78 # v1.1.1
+        with:
+          extra-conf: |
+            connect-timeout = 5
+            fallback = true
+            access-tokens = github.com=${{ github.token }}
+            ${{ env.PUBLISH == 'true' && env.TS_CLIENT_ID != '' && 'extra-substituters = http://tsnixcache?priority=30' || '' }}
+            extra-trusted-public-keys = tsnixcache:Chid5Mll6U8ZUCio/j4KqxgtIeqPxH8Duqpz96TU4Es=
+      - uses: Mic92/hestia@3810628b712e04690a9b526954d6036ed3240410 # v3.2.0
+        with:
+          version: v3.2.0
+          upstream-cache-filter: true
+          filter-drv-closures: true
+      # hestia splits the evaluator command on whitespace, so the selector needs
+      # a wrapper.
+      #
+      # When publishing, hestia is left out of the cache check: an output that
+      # only it holds still gets a job, which fetches it and uploads it.
+      - name: Write evaluator
+        run: |
+          cat > "$RUNNER_TEMP/select.nix" <<'EOF'
+          { outputs, ... }:
+          let
+            toplevel = _: c: c.config.system.build.toplevel or c.system;
+            pick = name: f: if outputs ? ${name} then { ${name} = f outputs.${name}; } else { };
+            # No runner, and nixpkgs dropped it.
+            perSystem = s: removeAttrs s [ "x86_64-darwin" ];
+          in
+          pick "checks" perSystem
+          // pick "packages" perSystem
+          // pick "devShells" perSystem
+          // pick "nixosConfigurations" (builtins.mapAttrs toplevel)
+          // pick "darwinConfigurations" (builtins.mapAttrs toplevel)
+          EOF
+          cat > "$RUNNER_TEMP/eval-jobs" <<'EOF'
+          #!/usr/bin/env bash
+          args=(--workers 4 --max-memory-size 3072 --select "$(cat "$RUNNER_TEMP/select.nix")")
+          if [ "$PUBLISH" = true ] && [ -n "$TS_CLIENT_ID" ]; then
+            args+=(--option substituters "http://tsnixcache https://cache.nixos.org")
+          fi
+          exec nix run nixpkgs#nix-eval-jobs -- "${args[@]}" "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/eval-jobs"
+      - id: matrix
+        uses: Mic92/hestia/matrix@3810628b712e04690a9b526954d6036ed3240410 # v3.2.0
+        with:
+          flake: "."
+          nix-eval-jobs: ${{ runner.temp }}/eval-jobs
+          runner-map: aarch64-darwin=macos-15
+
+  build:
+    needs: eval
+    if: needs.eval.outputs.any-jobs == 'true'
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.eval.outputs.matrix) }}
+    env:
+      INSTALLABLES: ${{ matrix.installables }}
+    steps:
+      - *tailnet
+      - *nix
+      - uses: Mic92/hestia@3810628b712e04690a9b526954d6036ed3240410 # v3.2.0
+        with:
+          version: v3.2.0
+          upstream-cache-filter: true
+          wait-manifest-version: ${{ needs.eval.outputs.manifest-version }}
+      # A grouped row holds several installables.
+      - name: Fetch derivations
+        run: |
+          read -ra installables <<< "$INSTALLABLES"
+          "$HESTIA_BIN" prefetch "${installables[@]}"
+      - name: Build
+        run: |
+          read -ra installables <<< "$INSTALLABLES"
+          nix build -L --no-link --print-out-paths "${installables[@]}" > "$RUNNER_TEMP/paths"
+      - name: Upload to tsnixcache
+        if: env.PUBLISH == 'true' && env.TS_CLIENT_ID != ''
+        run: nix copy --to 'http://tsnixcache?compression=zstd' --stdin < "$RUNNER_TEMP/paths"
+
+  # Fixed name to require in branch rules; matrix job names change.
+  result:
+    needs: [eval, build]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - env:
+          EVAL: ${{ needs.eval.result }}
+          BUILD: ${{ needs.build.result }}
+        run: |
+          echo "eval: $EVAL, build: $BUILD"
+          [ "$EVAL" = success ] && { [ "$BUILD" = success ] || [ "$BUILD" = skipped ]; }

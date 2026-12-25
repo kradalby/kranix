@@ -139,6 +139,36 @@ does not, and the two disagree. `settings.formatter.prettier.options =
 [RFC 166]: https://github.com/NixOS/rfcs/pull/166
 [recursiveUpdate]: https://nixos.org/manual/nixpkgs/stable/#function-library-lib.attrsets.recursiveUpdate
 
+## CI
+
+`flake.yml` is a reusable workflow that builds a whole flake: `checks`, `packages`,
+`devShells`, `nixosConfigurations` and `darwinConfigurations`, on x86_64 and aarch64
+Linux and Apple Silicon. It evaluates once and starts one job per output that no cache
+holds, so the caller never changes when the flake does:
+
+```yaml
+# .github/workflows/ci.yml
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions: {}
+jobs:
+  nix:
+    uses: kradalby/kranix/.github/workflows/flake.yml@main
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+```
+
+Require `nix / result` in branch rules; the other job names follow the flake.
+Default-branch builds are uploaded to tsnixcache. Pull requests only use the Actions cache.
+
+Set `meta.hestia.group = "small"` on checks that should share one runner, and
+`meta.hestia.os` to pick another one.
+
 ## Other options
 
 `proxyVendor = true` fetches deps via the module proxy (`go mod download`) instead
