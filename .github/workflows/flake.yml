@@ -56,8 +56,7 @@ jobs:
       matrix:
         include:
           - {name: current, prio: 35, check: '--check-cache-status'}
-          - {name: nixos-first, prio: 45, check: '--check-cache-status'}
-          - {name: nixos-first-nocheck, prio: 45, check: ''}
+          - {name: no-tsnixcache, prio: 35, check: '', subst: 'substituters = https://cache.nixos.org https://nixos-raspberrypi.cachix.org'}
     name: ${{ matrix.name }}
     permissions:
       contents: read
@@ -164,9 +163,12 @@ jobs:
             perSystem = name: s:
               mapAttrs (sys: mapAttrs (n: drv "${name}.${sys}.${n}"))
                 (keep (sys: _: sys != "x86_64-darwin" && wanted sys) s);
+            # garnix cannot build a host with a dot in its name, so flakes repeat
+            # dev.ldn as dev-ldn. Evaluate such a pair once.
+            repeated = s: n: builtins.match ".*\\..*" n != null && s ? ${builtins.replaceStrings [ "." ] [ "-" ] n};
             hosts = f: name: s:
               mapAttrs (n: c: drv "${name}.${n}" (f c))
-                (keep (_: c: systems == [ ] || wanted c.pkgs.stdenv.hostPlatform.system) s);
+                (keep (n: c: !repeated s n && (systems == [ ] || wanted c.pkgs.stdenv.hostPlatform.system)) s);
             pick = name: f: if outputs ? ${name} then { ${name} = f name outputs.${name}; } else { };
           in
           pick "checks" perSystem
@@ -194,6 +196,7 @@ jobs:
       - name: Measure
         env:
           CHECK: ${{ matrix.check }}
+          NIX_CONFIG: ${{ matrix.subst }}
         run: |
           t0=$(date +%s)
           nix build --no-link --print-out-paths --inputs-from "$KRANIX" nixpkgs#nix-eval-jobs > nej
@@ -208,6 +211,14 @@ jobs:
             grep -oE "from '[^']*'" "$RUNNER_TEMP/err" | sort | uniq -c | sed 's/^/RESULT  copied /' || true
             grep -iE "error|partial|disabling|timeout" "$RUNNER_TEMP/err" | cut -c1-200 | head -5 | sed 's/^/RESULT  err /' || true
           done
+          t0=$(date +%s%N)
+          cut -d' ' -f2- "$RUNNER_TEMP/out" | jq -r '.outputs // {} | .[] // empty' | while read -r o; do
+            h=${o#/nix/store/}; h=${h%%-*}
+            for c in http://tsnixcache https://cache.nixos.org https://nixos-raspberrypi.cachix.org; do
+              echo "RESULT head $(curl -s --head -m 20 -o /dev/null -w '%{http_code}' $c/$h.narinfo) $c ${o#*-}"
+            done
+          done
+          echo "RESULT heads took $(( ($(date +%s%N) - t0) / 1000000 ))ms"
           for h in 3mwxyk9949dqs248dc36y5jwvh69nmb7; do
             curl -s -m 20 -o /dev/null -w 'RESULT tsnixcache %{speed_download} B/s\n' "http://tsnixcache/nar/$h.nar.zstd" || true
             curl -s -m 20 -o /dev/null -w 'RESULT cache.nixos.org %{speed_download} B/s\n' https://cache.nixos.org/nar/0az5k06rxpdp5nbffimmdwh06pbm64jp5lgmxy1m1k9p14mpavhr.nar.zst
