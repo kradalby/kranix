@@ -22,10 +22,12 @@ env:
   # Tailscale checks the event too, so editing this grants nothing. An empty id
   # skips tsnixcache.
   TS_CLIENT_ID: >-
-    ${{ github.event_name == 'push' && ''
-    || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]') && ''
+    ${{ github.event_name == 'push' && 'TBP7tFZgn391CNTRL-kQxQHkFcx121CNTRL'
+    || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]') && 'TBP7tFZgn391CNTRL-kKKaWHHwX911CNTRL'
     || '' }}
-  TS_AUDIENCE: ${{ github.event_name == 'push' && '' || '' }}
+  TS_AUDIENCE: >-
+    ${{ github.event_name == 'push' && 'api.tailscale.com/TBP7tFZgn391CNTRL-kQxQHkFcx121CNTRL'
+    || 'api.tailscale.com/TBP7tFZgn391CNTRL-kKKaWHHwX911CNTRL' }}
   TS_TAG: ${{ github.event_name == 'push' && 'tag:github-builder' || 'tag:github-reader' }}
 
 jobs:
