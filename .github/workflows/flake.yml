@@ -32,7 +32,6 @@ jobs:
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       any-jobs: ${{ steps.matrix.outputs.any-jobs }}
-      manifest-version: ${{ steps.matrix.outputs.manifest-version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Before nix: tsnixcache is reachable on the tailnet only.
@@ -58,7 +57,6 @@ jobs:
         with:
           version: v3.2.0
           upstream-cache-filter: true
-          filter-drv-closures: true
       # hestia splits the evaluator command on whitespace, so the selector needs
       # a wrapper.
       #
@@ -95,6 +93,24 @@ jobs:
           flake: "."
           nix-eval-jobs: ${{ runner.temp }}/eval-jobs
           runner-map: aarch64-darwin=macos-15
+      # Not hestia's own derivation hand-over: it deduplicates against packs
+      # GitHub has evicted, so builds in a quiet repo cannot fetch them
+      # (Mic92/hestia#196). As a plain cache, a miss only costs a rebuild.
+      - name: Export derivations
+        if: steps.matrix.outputs.any-jobs == 'true'
+        env:
+          MATRIX: ${{ steps.matrix.outputs.matrix }}
+        run: |
+          jq -r '.include[].installables | split(" ")[] | rtrimstr("^*")' <<< "$MATRIX" |
+            nix copy --stdin --quiet --to "file://$RUNNER_TEMP/drvs?compression=none"
+          tar -C "$RUNNER_TEMP" -c drvs | zstd -q > "$RUNNER_TEMP/drvs.tar.zst"
+      - if: steps.matrix.outputs.any-jobs == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: drvs
+          path: ${{ runner.temp }}/drvs.tar.zst
+          compression-level: 0
+          retention-days: 1
 
   build:
     needs: eval
@@ -118,12 +134,16 @@ jobs:
         with:
           version: v3.2.0
           upstream-cache-filter: true
-          wait-manifest-version: ${{ needs.eval.outputs.manifest-version }}
-      # A grouped row holds several installables.
-      - name: Fetch derivations
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: drvs
+          path: ${{ runner.temp }}
+      - name: Import derivations
         run: |
+          zstd -dc "$RUNNER_TEMP/drvs.tar.zst" | tar -C "$RUNNER_TEMP" -x
           read -ra installables <<< "$INSTALLABLES"
-          "$HESTIA_BIN" prefetch "${installables[@]}"
+          nix copy --quiet --no-check-sigs --from "file://$RUNNER_TEMP/drvs" "${installables[@]%^\*}"
+      # A grouped row holds several installables.
       - name: Build
         run: |
           read -ra installables <<< "$INSTALLABLES"
