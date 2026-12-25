@@ -63,6 +63,17 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+      # Evaluation unpacks every flake input, which takes longer than evaluating.
+      # Main saves them for the pull requests. It does not read them itself: any
+      # workflow on main can write to this cache, and the fleet trusts what main
+      # publishes. That also leaves out inputs no longer in use.
+      - name: Restore flake inputs
+        if: env.PUBLISH != 'true'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ~/.cache/nix
+          key: flake-inputs-${{ hashFiles('**/flake.lock', '.tack/*') }}
+          restore-keys: flake-inputs-
       # Before nix: tsnixcache is reachable on the tailnet only.
       - &tailnet
         name: Join tailnet
@@ -196,6 +207,12 @@ jobs:
                 "::error title=Does not evaluate::\(.attr)%0A\($error)"
               else "evaluated \(.attr)" end'
           jq -es 'all(.error | not)' "$RUNNER_TEMP/jobs.jsonl" > /dev/null
+      - name: Save flake inputs
+        if: env.PUBLISH == 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ~/.cache/nix
+          key: flake-inputs-${{ hashFiles('**/flake.lock', '.tack/*') }}
       # Not nix-eval-jobs' own check: it asks for every dependency too, with a GET,
       # which makes tsnixcache compress the whole path. An error counts as a miss:
       # a Linux runner then finds the output itself, and Mac builds are asked for
