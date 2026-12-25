@@ -50,19 +50,25 @@ env:
 jobs:
   eval:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: current, prio: 35, check: '--check-cache-status'}
+          - {name: nixos-first, prio: 45, check: '--check-cache-status'}
+          - {name: nixos-first-nocheck, prio: 45, check: ''}
+    name: ${{ matrix.name }}
     permissions:
       contents: read
       actions: read
       id-token: write
-    outputs:
-      tools: ${{ steps.tools.outputs.paths }}
-      linux: ${{ steps.rows.outputs.linux }}
-      mac: ${{ steps.rows.outputs.mac }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+          repository: kradalby/dotfiles
+          ref: ghactions-nix
       # Before nix: tsnixcache is reachable on the tailnet only.
       - &tailnet
         name: Join tailnet
@@ -95,8 +101,8 @@ jobs:
             fallback = true
             always-allow-substitutes = true
             ${{ runner.os == 'Linux' && runner.arch == 'ARM64' && 'extra-system-features = kvm' || '' }}
-            extra-substituters = ${{ env.TS_CLIENT_ID != '' && 'http://tsnixcache?priority=35' || 'https://cache.nixos.org' }} ${{ inputs.raspberry-pi-cache && 'https://nixos-raspberrypi.cachix.org' || '' }}
-            extra-trusted-public-keys = tsnixcache:Chid5Mll6U8ZUCio/j4KqxgtIeqPxH8Duqpz96TU4Es= ${{ inputs.raspberry-pi-cache && 'nixos-raspberrypi.cachix.org-1:4iMO9LXa8BqhU+Rpg6LQKiGa2lsNh/j2oiYLNOQ5sPI=' || '' }}
+            extra-substituters = ${{ env.TS_CLIENT_ID != '' && format('http://tsnixcache?priority={0}', matrix.prio) || 'https://cache.nixos.org' }} ${{ true && 'https://nixos-raspberrypi.cachix.org' || '' }}
+            extra-trusted-public-keys = tsnixcache:Chid5Mll6U8ZUCio/j4KqxgtIeqPxH8Duqpz96TU4Es= ${{ true && 'nixos-raspberrypi.cachix.org-1:4iMO9LXa8BqhU+Rpg6LQKiGa2lsNh/j2oiYLNOQ5sPI=' || '' }}
       # From kranix's own lock, so the runner image cannot change what a step does.
       # As store paths: only this job has to evaluate nixpkgs for them.
       - name: Pick tools
@@ -142,7 +148,7 @@ jobs:
       # a wrapper.
       - name: Write evaluator
         env:
-          SYSTEMS: ${{ inputs.systems }}
+          SYSTEMS: aarch64-linux aarch64-darwin
         run: |
           cat > "$RUNNER_TEMP/select.nix" <<'EOF'
           { outputs, ... }:
@@ -185,245 +191,24 @@ jobs:
             --select "$(cat "$RUNNER_TEMP/select.nix")" "$@" | tee "$RUNNER_TEMP/jobs.jsonl"
           EOF
           chmod +x "$RUNNER_TEMP/eval-jobs"
-      - id: matrix
-        uses: Mic92/hestia/matrix@v3.2.0
-        with:
-          flake: "."
-          nix-eval-jobs: ${{ runner.temp }}/eval-jobs
-      # Macs are scarce: an account gets five at once. So one per repo, and only
-      # for work that needs it.
-      #
-      # preferLocalBuild marks what is cheaper to build than to fetch: config
-      # files, symlink trees, a darwin system itself. The Mac that uses them
-      # builds them in seconds. Checks always run.
-      #
-      # Missing Linux builds inside a darwin system, like a VM image, go to Linux.
-      #
-      # On arm, checks and shells share a runner, with the packages they need,
-      # because each would build the same dependencies. Other packages and hosts
-      # are large, and get their own.
-      #
-      # shortcut: a Mac gets a Linux output from the caches only. A fork's pull
-      # request cannot write to one, so there such a Mac build fails. Pass the
-      # output in an artifact when a repo has a Mac check that needs Linux.
-      - id: rows
-        name: Plan runners
+      - name: Measure
         env:
-          MATRIX: ${{ steps.matrix.outputs.matrix }}
+          CHECK: ${{ matrix.check }}
         run: |
-          cd "$RUNNER_TEMP"
-          jq --slurpfile jobs jobs.jsonl '
-            [.include[] | select(.system == "aarch64-darwin") | .installables | split(" ")[] | rtrimstr("^*")] as $missing |
-            [$jobs[] | select(.drvPath | IN($missing[]))] |
-            ([$jobs[] | select(.system == "aarch64-linux" and (.attr | test("^(checks|devShells)\\.")) and (.isCached | not))]) as $arm |
-            {
-              arm: ($arm | map(.drvPath, .neededBuilds[]) | unique),
-              checks: (map(select(.attr | startswith("checks.")) | .drvPath) | unique),
-              roots: (map(.drvPath) | unique)
-            }' <<< "$MATRIX" > mac.json
-          # What to build for these comes from nix, not from neededBuilds: that looks at
-          # a dependency once, and loses the outputs that only a second user asks for.
-          # A path nix cannot get at all is no failure to nix, but it is here.
-          if ! jq -r '.roots[]' mac.json | xargs -r nix-store --realise --dry-run 2> dry-run ||
-            grep "don't know how to build" dry-run; then
-            cat dry-run
-            exit 1
-          fi
-          sed -n 's|^ *\(/nix/store/.*\.drv\)$|\1|p' dry-run | sort -u > inspect
-          # A fixed-output derivation has its output path in env only. An output whose
-          # path is not known yet has a placeholder there.
-          xargs -r nix derivation show < inspect | jq -s --slurpfile mac mac.json '
-            def store: "/nix/store/" + ltrimstr("/nix/store/");
-            map((.derivations // .) | to_entries[] | .value as $drv | {
-              drv: (.key | store),
-              system: $drv.system,
-              inputs: (($drv.inputs.drvs // $drv.inputDrvs) | with_entries(.key |= store | .value |= .outputs)),
-              outputs: ($drv.outputs | with_entries(.value = ((.value.path // $drv.env[.key] // "" | select(contains("-")) | store) // null)))
-            } | .left = (
-              .system == "aarch64-darwin" and (.drv | IN($mac[0].checks[]) | not)
-              and (($drv.env.preferLocalBuild // $drv.structuredAttrs.preferLocalBuild) | IN("1", true))
-            ))' > drvs.json
-          # nix-eval-jobs takes any error from a cache for a miss, so ask again
-          # before starting a runner. Here an error fails the step, if the plan needs
-          # the answer. HEAD, because a GET makes tsnixcache compress the whole path.
-          jq -r --arg tailnet "$TS_CLIENT_ID" '
-            [.[] | select($tailnet != "" and .system != "builtin" and (.left | not)) | .outputs[] | values] | unique[]' drvs.json |
-            while read -r out; do
-              hash=${out#/nix/store/}
-              status=$(curl -sS --head --retry 3 --max-time 60 -o /dev/null -w '%{http_code}' "http://tsnixcache/${hash%%-*}.narinfo") ||
-                status="$status/curl-$?"
-              echo "$out $status"
-            done > answers
-          # An empty plan says "none", so that a lost output is not taken for one.
-          jq -n -r --slurpfile mac mac.json --slurpfile drvs drvs.json --rawfile inspect inspect --rawfile answers answers --slurpfile matrix <(echo "$MATRIX") '
-            {
-              "x86_64-linux": "ubuntu-24.04",
-              "aarch64-linux": "ubuntu-24.04-arm",
-              "aarch64-darwin": "macos-15"
-            } as $os |
-            def row($name): {
-              name: $name,
-              os: ($os[.[0].system] // error("no runner for \(.[0].system): \(.[0].drvs[0])")),
-              installables: (map(.drvs[]) | unique | map(. + "^*") | join(" "))
-            };
-            $mac[0] as $mac | $drvs[0] as $drvs |
-            ($answers | split("\n") | map(split(" ") | select(. != []) | {(.[0]): .[1]}) | add // {}) as $answers |
-            if ($drvs | length) != ($inspect | split("\n") - [""] | length) then error("not every derivation was inspected") else . end |
-
-            ($matrix[0].include | map(select(.system != "aarch64-darwin") |
-              {name, system, drvs: (.installables | split(" ") | map(rtrimstr("^*")))})) as $native |
-            ($native | map(.drvs[])) as $planned |
-
-            # From the outputs down, as nix does: stop where a cache has what is
-            # asked for, so what only that build needed is not built either.
-            ($drvs | map({(.drv): .}) | add // {}) as $by |
-            def cached: $answers[. // ""] as $status |
-              if $status == "200" then true elif $status | IN(null, "404") then false
-              else error("tsnixcache answered \($status) for \(.)") end;
-            def missing($names): .left or any(.outputs[$names[]]; cached | not);
-            def walk_down:
-              (reduce (to_entries[] | .value as $names | $by[.key] | select(missing($names)) | .inputs | to_entries[]
-                | select($by[.key])) as $input (.; .[$input.key] |= (. + $input.value | unique))) as $next |
-              if $next == . then . else $next | walk_down end;
-            ($mac.roots | map(select($by[.]) | {(.): ($by[.].outputs | keys)}) | add // {} | walk_down) as $wanted |
-            ($wanted | to_entries | map(.value as $names | $by[.key] | select(missing($names)) |
-              # nix builds these itself, on any system
-              select(.system != "builtin") |
-              select(.left | not) |
-              select(.drv | IN($planned[]) | not) |
-              {system, drvs: [.drv]}
-            )) as $found |
-
-            ($native | map(select(.system == "aarch64-linux" and any(.drvs[]; IN($mac.arm[]))))) as $shared |
-            {
-              linux: (
-                ($native - $shared | map([.] | row(.[0].name))) +
-                ($shared + ($found | map(select(.system != "aarch64-darwin"))) | group_by(.system) | map(row(.[0].system)))
-              ),
-              mac: ($found | map(select(.system == "aarch64-darwin")) | if . == [] then [] else [row("aarch64-darwin")] end)
-            } | to_entries[] | "\(.key)=" + (if .value == [] then "none" else {include: .value} | tojson end)
-          ' > plan
-          tee -a "$GITHUB_OUTPUT" < plan
-          jq -r '.[] | select(.left) | "left to the Mac that uses it: " + .drv' drvs.json
-      # Not hestia's own derivation hand-over: it deduplicates against packs
-      # GitHub has evicted, so builds in a quiet repo cannot fetch them
-      # (Mic92/hestia#196). As a plain cache, a miss only costs a rebuild.
-      - name: Export derivations
-        if: steps.rows.outputs.linux != 'none' || steps.rows.outputs.mac != 'none'
-        run: |
-          sed 's/^[a-z]*=//; /^none$/d' "$RUNNER_TEMP/plan" | jq -r '.include[].installables | split(" ")[] | rtrimstr("^*")' |
-            nix copy --stdin --quiet --to "file://$RUNNER_TEMP/drvs?compression=none"
-          tar -C "$RUNNER_TEMP" -c drvs | zstd -q > "$RUNNER_TEMP/drvs.tar.zst"
-      - if: steps.rows.outputs.linux != 'none' || steps.rows.outputs.mac != 'none'
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: drvs
-          path: ${{ runner.temp }}/drvs.tar.zst
-          compression-level: 0
-          # Later than this, rerun all jobs and not only the failed ones.
-          retention-days: 7
-          overwrite: true
-
-  linux:
-    needs: eval
-    if: needs.eval.outputs.linux != 'none'
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
-    # A cold Raspberry Pi kernel takes over two hours.
-    timeout-minutes: 180
-    permissions: &permissions
-      contents: read
-      actions: read
-      id-token: write
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.eval.outputs.linux) }}
-    env: &build-env
-      INSTALLABLES: ${{ matrix.installables }}
-      TOOLS: ${{ needs.eval.outputs.tools }}
-    steps: &build
-      # Some package tests need them. NixOS allows them; Ubuntu's AppArmor does not.
-      - name: Allow user namespaces
-        if: runner.os == 'Linux'
-        run: sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
-      - *tailnet
-      - *nix
-      - *tools
-      - *caches
-      - uses: Mic92/hestia@v3.2.0
-        with:
-          version: v3.2.0
-          upstream-cache-filter: true
-      - uses: actions/download-artifact@v8.0.2
-        with:
-          name: drvs
-          path: ${{ runner.temp }}
-      - name: Import derivations
-        run: |
-          zstd -dc "$RUNNER_TEMP/drvs.tar.zst" | tar -C "$RUNNER_TEMP" -x
-          read -ra installables <<< "$INSTALLABLES"
-          nix copy --quiet --no-check-sigs --from "file://$RUNNER_TEMP/drvs" "${installables[@]%^\*}"
-          rm -r "$RUNNER_TEMP/drvs" "$RUNNER_TEMP/drvs.tar.zst"
-      - name: Build
-        id: build
-        # Below the job limit, so that a build that runs out of time is uploaded.
-        timeout-minutes: ${{ runner.os == 'macOS' && 100 || 160 }}
-        run: |
-          read -ra installables <<< "$INSTALLABLES"
-          nix build -L --keep-going --no-link "${installables[@]}"
-      # After a failure too, and with everything built here (ultimate), so the next
-      # run does not start over.
-      - name: Upload to tsnixcache
-        if: ${{ !cancelled() && env.PUBLISH == 'true' && steps.build.outcome != 'skipped' }}
-        env:
-          BUILD: ${{ steps.build.outcome }}
-        run: |
-          read -ra installables <<< "$INSTALLABLES"
-          nix path-info --all --json --json-format 1 |
-            jq -r 'to_entries[] | select(.value.ultimate and (.key | endswith(".drv") | not)) | .key' > "$RUNNER_TEMP/paths"
-          if [ "$BUILD" = success ]; then
-            nix path-info "${installables[@]}" >> "$RUNNER_TEMP/paths"
-          fi
-          nix copy --to 'http://tsnixcache?compression=zstd' --stdin < "$RUNNER_TEMP/paths"
-
-  # After Linux: a Mac cannot build the Linux parts it may need, and a commit
-  # that fails on Linux should not cost one.
-  mac:
-    needs: [eval, linux]
-    if: >-
-      ${{ !cancelled() && needs.eval.result == 'success' && needs.eval.outputs.mac != 'none'
-      && (needs.linux.result == 'success' || needs.eval.outputs.linux == 'none') }}
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
-    permissions: *permissions
-    strategy:
-      matrix: ${{ fromJSON(needs.eval.outputs.mac) }}
-    env: *build-env
-    steps: *build
-
-  # Fixed name to require in branch rules; matrix job names change.
-  result:
-    needs: [eval, linux, mac]
-    if: always()
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions: {}
-    steps:
-      # Plain bash, because this job has no nix.
-      - env:
-          EVAL: ${{ needs.eval.result }}
-          LINUX_PLAN: ${{ needs.eval.outputs.linux }}
-          LINUX: ${{ needs.linux.result }}
-          MAC_PLAN: ${{ needs.eval.outputs.mac }}
-          MAC: ${{ needs.mac.result }}
-        run: |
-          echo "eval: $EVAL, linux: $LINUX, mac: $MAC"
-          stage() {
-            case $1 in
-              "") return 1 ;;
-              none) [ "$2" = skipped ] ;;
-              *) [ "$2" = success ] ;;
-            esac
-          }
-          [ "$EVAL" = success ] && stage "$LINUX_PLAN" "$LINUX" && stage "$MAC_PLAN" "$MAC"
+          t0=$(date +%s)
+          nix build --no-link --print-out-paths --inputs-from "$KRANIX" nixpkgs#nix-eval-jobs > nej
+          echo "RESULT tool $(( $(date +%s) - t0 ))s"
+          for pass in cold warm; do
+            t0=$(date +%s)
+            timeout 660 "$(cat nej)/bin/nix-eval-jobs" --workers 4 --max-memory-size 3072 --select "$(cat "$RUNNER_TEMP/select.nix")" \
+              --flake . $CHECK --meta --force-recurse 2> "$RUNNER_TEMP/err" |
+              while read -r l; do echo "$(( $(date +%s) - t0 )) $l"; done > "$RUNNER_TEMP/out" || true
+            echo "RESULT $pass total $(( $(date +%s) - t0 ))s, first job $(head -1 "$RUNNER_TEMP/out" | cut -d' ' -f1)s, jobs $(wc -l < "$RUNNER_TEMP/out")"
+            cut -d' ' -f2- "$RUNNER_TEMP/out" | jq -rs 'sort_by(-.stats.wallMs)[:8][] | "RESULT   \(.stats.wallMs/1000|floor)s \(.attr)"'
+            grep -oE "from '[^']*'" "$RUNNER_TEMP/err" | sort | uniq -c | sed 's/^/RESULT  copied /' || true
+            grep -iE "error|partial|disabling|timeout" "$RUNNER_TEMP/err" | cut -c1-200 | head -5 | sed 's/^/RESULT  err /' || true
+          done
+          for h in 3mwxyk9949dqs248dc36y5jwvh69nmb7; do
+            curl -s -m 20 -o /dev/null -w 'RESULT tsnixcache %{speed_download} B/s\n' "http://tsnixcache/nar/$h.nar.zstd" || true
+            curl -s -m 20 -o /dev/null -w 'RESULT cache.nixos.org %{speed_download} B/s\n' https://cache.nixos.org/nar/0az5k06rxpdp5nbffimmdwh06pbm64jp5lgmxy1m1k9p14mpavhr.nar.zst
+          done
