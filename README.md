@@ -164,7 +164,11 @@ jobs:
 ```
 
 Require `nix / result` in branch rules; the other job names follow the flake.
-Default-branch builds are uploaded to tsnixcache. Pull requests only use the Actions cache.
+Builds read the Actions cache first, then tsnixcache. Only default-branch builds are
+uploaded to tsnixcache. All Mac builds of a repo share one runner.
+
+Action versions are tags, locked to commits in `.github/workflows/actions.lock`. After
+changing a `uses:`, run `gh actions-lock`.
 
 Set `meta.hestia.group = "small"` on checks that should share one runner, and
 `meta.hestia.os` to pick another one.
