@@ -143,8 +143,8 @@ does not, and the two disagree. `settings.formatter.prettier.options =
 
 `flake.yml` is a reusable workflow that builds a whole flake: `checks`, `packages`,
 `devShells`, `nixosConfigurations`, `darwinConfigurations` and `homeConfigurations`, on
-x86_64 and aarch64 Linux and Apple Silicon. It evaluates once and starts one job per output that no cache
-holds, so the caller never changes when the flake does:
+x86_64 and aarch64 Linux and Apple Silicon. It evaluates once and only builds what no
+cache holds, so the caller never changes when the flake does:
 
 ```yaml
 # .github/workflows/ci.yml
@@ -167,22 +167,27 @@ Require `nix / result` in branch rules; the other job names follow the flake.
 Builds read the Actions cache first, then tsnixcache. Only pushes to `main` upload to
 tsnixcache, and those builds skip the Actions cache, because its contents are unsigned.
 
-Inputs, both optional: `systems` limits what is built, `nix-conf` adds nix.conf lines such
-as another binary cache.
+Inputs, both optional: `systems` limits what is built, for example
+`aarch64-linux aarch64-darwin`. `raspberry-pi-cache: true` also trusts the
+nixos-raspberrypi cache, for flakes with a Pi.
 
 ### Runners
 
-- **Mac**: at most one per repo, after Linux has passed, and only when something real is
+- **Mac**: at most one per run, after Linux has passed, and only when something real is
   missing: a check, or a derivation without `preferLocalBuild`. That flag marks config
   files and symlink trees. They are evaluated, not built, so a mistake in one shows up on
   the Mac that uses it. A darwin system whose packages are cached needs no runner.
-- **arm Linux**: one for all checks and shells, one per package and host. Linux builds
-  inside a darwin system, like a VM image, run here too.
+- **arm Linux**: one for all checks and shells, with the packages they need. One for each
+  other package and each host. Linux builds inside a darwin system, like a VM image, run
+  here too.
 - **x86 Linux**: one per output. Set `meta.hestia.group = "small"` on checks that should
   share one; a group must stay within one system.
 
 Action versions are tags, locked to commits in `.github/workflows/actions.lock`. After
-changing a `uses:`, run `gh actions-lock`.
+changing a `uses:`, run `gh actions-lock`. `checks.x86_64-linux.ci-plan` tests how runners
+are planned.
+
+Rerun failed jobs within a week; after that, rerun all jobs.
 
 ## Other options
 

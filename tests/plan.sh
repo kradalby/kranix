@@ -1,5 +1,6 @@
-# Runs the "Plan runners" step of flake.yml on small cases. nix is a stub that
-# prints canned derivations, so no case needs a Mac, a store or a network.
+# Runs steps of flake.yml on small cases: which runners it plans, and when the
+# result is green. nix is a stub that prints canned derivations, so no case needs
+# a Mac, a store or a network.
 # usage: plan.sh path/to/flake.yml
 set -euo pipefail
 
@@ -7,8 +8,9 @@ export RUNNER_TEMP GITHUB_OUTPUT MATRIX
 RUNNER_TEMP=$(mktemp -d)
 GITHUB_OUTPUT=$RUNNER_TEMP/output
 yq -r '.jobs.eval.steps[] | select(.id == "rows").run' "$1" >"$RUNNER_TEMP/step"
+yq -r '.jobs.eval.steps[] | select(.name == "Write evaluator").run' "$1" >"$RUNNER_TEMP/evaluator"
+yq -r '.jobs.result.steps[0].run' "$1" >"$RUNNER_TEMP/result"
 
-# The step calls nix through xargs, which needs a real program.
 mkdir "$RUNNER_TEMP/bin"
 printf '#!%s\ncat "$RUNNER_TEMP/show"\n' "$BASH" >"$RUNNER_TEMP/bin/nix"
 chmod +x "$RUNNER_TEMP/bin/nix"
@@ -30,63 +32,99 @@ drv() {
   }}' --args "$@"
 }
 
-# plan JOBS DRVS: prints "runner: derivations" for every planned job
+run() { bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/$1"; }
+
+# plan JOBS DRVS: prints "stage runner name: derivations" for every planned job
 plan() {
   echo "$1" >"$RUNNER_TEMP/jobs.jsonl"
   jq -s '{derivations: (add // {})}' <<<"$2" >"$RUNNER_TEMP/show"
-  MATRIX=$(jq -sc '{include: map({name: .attr, system, os: "unused", installables: "\(.drvPath)^*"})}' <<<"$1")
+  MATRIX=$(jq -sc '{include: (map({name: .attr, system, os: "unused", installables: "\(.drvPath)^*"}) | unique_by(.installables))}' <<<"$1")
   : >"$GITHUB_OUTPUT"
-  bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/step" >/dev/null || return
-  sed 's/^[a-z]*=//' "$GITHUB_OUTPUT" |
-    jq -r '.include[] | "\(.os) \(.name): \(.installables | gsub("/nix/store/|\\.drv\\^\\*"; ""))"'
+  run step >"$RUNNER_TEMP/log" 2>&1 || { cat "$RUNNER_TEMP/log"; return 1; }
+  jq -Rr 'capture("^(?<stage>linux|mac)=(?<plan>.*)$") // error("odd output: " + .) | .stage as $stage |
+    if .plan == "none" then "\($stage) none" else
+      .plan | fromjson.include[] | "\($stage) \(.os) \(.name): \(.installables | gsub("/nix/store/|\\.drv\\^\\*"; ""))"
+    end' "$GITHUB_OUTPUT"
 }
 
+# expect NAME WANT JOBS DRVS
 expect() {
-  if [ "$2" != "$3" ]; then
-    printf 'FAIL %s\n--- want\n%s\n--- got\n%s\n' "$1" "$2" "$3"
+  local got
+  got=$(plan "$3" "$4") || { echo "FAIL $1: $got"; exit 1; }
+  if [ "$2" != "$got" ]; then
+    printf 'FAIL %s\n--- want\n%s\n--- got\n%s\n' "$1" "$2" "$got"
     exit 1
   fi
   echo "ok $1"
 }
 
+# fails NAME MESSAGE COMMAND...: the command fails, and says why
 fails() {
-  if plan "$2" "$3" >/dev/null 2>&1; then
-    echo "FAIL $1: planned instead of failing"
-    exit 1
-  fi
-  echo "ok $1"
+  local name=$1 message=$2 out
+  shift 2
+  if out=$("$@" 2>&1); then echo "FAIL $name: passed"; exit 1; fi
+  if ! grep -qF "$message" <<<"$out"; then echo "FAIL $name: $out"; exit 1; fi
+  echo "ok $name"
 }
 
 m=aarch64-darwin l=aarch64-linux x=x86_64-linux
+none=$'linux none\nmac none'
 
-expect "nothing missing needs no runner" "" "$(plan "" "")"
+expect "nothing missing needs no runner" "$none" "" ""
 
-expect "a darwin system of config files needs no runner" "" \
-  "$(plan "$(job darwinConfigurations.mac $m system etc)" "$(drv system $m cheap; drv etc $m cheap)")"
+expect "a darwin system of config files needs no runner" "$none" \
+  "$(job darwinConfigurations.mac $m system etc)" "$(drv system $m cheap; drv etc $m cheap)"
 
 expect "a real mac build gets a mac, without the config files" \
-  "macos-15 aarch64-darwin: tool" \
-  "$(plan "$(job darwinConfigurations.mac $m system etc tool)" "$(drv system $m cheap; drv etc $m cheap; drv tool $m)")"
+  $'linux none\nmac macos-15 aarch64-darwin: tool' \
+  "$(job darwinConfigurations.mac $m system etc tool)" "$(drv system $m cheap; drv etc $m cheap; drv tool $m)"
 
 expect "a check runs even when it is cheap" \
-  "macos-15 aarch64-darwin: fmt" \
-  "$(plan "$(job checks.$m.fmt $m fmt)" "$(drv fmt $m cheap)")"
+  $'linux none\nmac macos-15 aarch64-darwin: fmt' \
+  "$(job checks.$m.fmt $m fmt)" "$(drv fmt $m cheap)"
 
 expect "linux parts of a mac build go to linux, cheap or not" \
-  "ubuntu-24.04-arm aarch64-linux: image unit" \
-  "$(plan "$(job darwinConfigurations.mac $m system image unit)" "$(drv system $m cheap; drv image $l; drv unit $l cheap)")"
+  $'linux ubuntu-24.04-arm aarch64-linux: image unit\nmac none' \
+  "$(job darwinConfigurations.mac $m system image unit)" "$(drv system $m cheap; drv image $l; drv unit $l cheap)"
 
 expect "linux parts of a mac check are built too" \
-  "$(printf '%s\n' "ubuntu-24.04-arm aarch64-linux: vm" "macos-15 aarch64-darwin: test")" \
-  "$(plan "$(job checks.$m.test $m test vm)" "$(drv test $m; drv vm $l)")"
+  $'linux ubuntu-24.04-arm aarch64-linux: vm\nmac macos-15 aarch64-darwin: test' \
+  "$(job checks.$m.test $m test vm)" "$(drv test $m; drv vm $l)"
 
 expect "a build is planned once" \
-  "ubuntu-24.04-arm packages.$l.image: image" \
-  "$(plan "$(job packages.$l.image $l image; job darwinConfigurations.mac $m system image)" "$(drv system $m cheap; drv image $l)")"
+  $'linux ubuntu-24.04-arm packages.aarch64-linux.image: image\nmac none' \
+  "$(job packages.$l.image $l image; job darwinConfigurations.mac $m system image)" "$(drv system $m cheap; drv image $l)"
 
-expect "arm checks and shells share a runner, x86 and hosts do not" \
-  "$(printf '%s\n' "ubuntu-24.04-arm nixosConfigurations.pi: pi" "ubuntu-24.04 checks.$x.a: xa" "ubuntu-24.04 checks.$x.b: xb" "ubuntu-24.04-arm aarch64-linux: a shell")" \
-  "$(plan "$(job checks.$l.a $l a; job devShells.$l.default $l shell; job nixosConfigurations.pi $l pi; job checks.$x.a $x xa; job checks.$x.b $x xb)" "")"
+expect "x86 outputs and hosts do not share a runner" \
+  $'linux ubuntu-24.04-arm nixosConfigurations.pi: pi\nlinux ubuntu-24.04 checks.x86_64-linux.a: xa\nlinux ubuntu-24.04 checks.x86_64-linux.b: xb\nmac none' \
+  "$(job nixosConfigurations.pi $l pi; job checks.$x.a $x xa; job checks.$x.b $x xb)" ""
 
-fails "an unknown system" "$(job darwinConfigurations.mac $m system odd)" "$(drv system $m cheap; drv odd riscv64-linux)"
-fails "a derivation nobody could inspect" "$(job darwinConfigurations.mac $m system tool)" "$(drv system $m cheap)"
+# hugin: packages.default is also checks.build, and both need the frontend.
+expect "arm checks, shells and the packages they need share a runner" \
+  $'linux ubuntu-24.04-arm packages.aarch64-linux.sdcard: sdcard\nlinux ubuntu-24.04-arm aarch64-linux: elm hugin lint shell\nmac none' \
+  "$(job packages.$l.default $l hugin elm; job checks.$l.build $l hugin elm; job packages.$l.elm $l elm
+    job checks.$l.lint $l lint elm; job devShells.$l.default $l shell; job packages.$l.sdcard $l sdcard)" ""
+
+fails "an unknown system inside a mac build" "no runner for riscv64-linux" \
+  plan "$(job darwinConfigurations.mac $m system odd)" "$(drv system $m cheap; drv odd riscv64-linux)"
+fails "an output of an unknown system" "no runner for riscv64-linux" \
+  plan "$(job packages.riscv64-linux.odd riscv64-linux odd)" ""
+fails "a derivation nobody could inspect" "not every derivation was inspected" \
+  plan "$(job darwinConfigurations.mac $m system tool)" "$(drv system $m cheap)"
+
+systems() { SYSTEMS=$1 run evaluator; }
+systems "" && systems "$l $m" && echo "ok known systems"
+fails "a typo in systems" "unknown system" systems aarch64-linuz
+
+# result EVAL LINUX-PLAN LINUX MAC-PLAN MAC
+result() {
+  NEEDS=$(jq -nc '$ARGS.positional as [$eval, $lp, $linux, $mp, $mac] | {
+    eval: {result: $eval, outputs: ({linux: $lp, mac: $mp} | with_entries(select(.value != "")))},
+    linux: {result: $linux}, mac: {result: $mac}}' --args "$@") run result >/dev/null
+}
+result success none skipped none skipped && echo "ok green when nothing was missing"
+result success '{}' success '{}' success && echo "ok green when everything passed"
+fails "red when evaluation failed" "" result failure "" skipped "" skipped
+fails "red when linux failed" "" result success '{}' failure '{}' skipped
+fails "red when a planned job did not run" "" result success none skipped '{}' skipped
+fails "red when a plan got lost" "" result success "" skipped none skipped
