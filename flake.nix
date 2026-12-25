@@ -73,7 +73,15 @@
         }
         # The same on every system, so one is enough.
         // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
-          ci-plan = pkgs.runCommand "ci-plan" { nativeBuildInputs = [ pkgs.jq pkgs.yq-go ]; } ''
+          ci-plan = pkgs.runCommand "ci-plan" { nativeBuildInputs = [ pkgs.yq-go ]; } ''
+            # The jq of the ubuntu-24.04 runners, which parses less than a new one.
+            install -D ${
+              pkgs.fetchurl {
+                url = "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-amd64";
+                hash = "sha256-WULJsJNOUQ7mHrPjAnPxs/4lkN+TkzqT18WLgdGcj/U=";
+              }
+            } bin/jq
+            PATH=$PWD/bin:$PATH
             bash ${./tests/plan.sh} ${./.github/workflows/flake.yml}
             touch $out
           '';

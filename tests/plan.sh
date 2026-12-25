@@ -4,7 +4,7 @@
 # usage: plan.sh path/to/flake.yml
 set -euo pipefail
 
-export RUNNER_TEMP GITHUB_OUTPUT MATRIX TS_CLIENT_ID=id CACHED=
+export RUNNER_TEMP GITHUB_OUTPUT MATRIX TS_CLIENT_ID=id CACHED= UNSEEN=
 RUNNER_TEMP=$(mktemp -d)
 GITHUB_OUTPUT=$RUNNER_TEMP/output
 yq -r '.jobs.eval.steps[] | select(.id == "rows").run' "$1" >"$RUNNER_TEMP/step"
@@ -13,6 +13,16 @@ yq -r '.jobs.result.steps[0].run' "$1" >"$RUNNER_TEMP/result"
 
 mkdir "$RUNNER_TEMP/bin"
 printf '#!%s\ncat "$RUNNER_TEMP/show"\n' "$BASH" >"$RUNNER_TEMP/bin/nix"
+# The dry run also finds what is in UNSEEN, which nix-eval-jobs did not.
+cat >"$RUNNER_TEMP/bin/nix-store" <<EOF
+#!$BASH
+[ "\$UNSEEN" != broken ] || { echo "error: no daemon" >&2; exit 1; }
+{ echo "these derivations will be built:"
+  jq -r '"  " + .neededBuilds[]' "$RUNNER_TEMP/jobs.jsonl"
+  [ -z "\$UNSEEN" ] || echo "  /nix/store/\$UNSEEN.drv"
+  echo "these paths will be fetched:"
+  echo "  /nix/store/bash"; } >&2
+EOF
 # tsnixcache holds the outputs named in CACHED. It can be down, or break off.
 cat >"$RUNNER_TEMP/bin/curl" <<EOF
 #!$BASH
@@ -21,6 +31,7 @@ cat >"$RUNNER_TEMP/bin/curl" <<EOF
 [[ " \$* " = *" --head "* ]] || { echo "not a HEAD request" >&2; exit 2; }
 name=\${!#}
 name=\${name#http://tsnixcache/}
+[ "\$name" != sick.narinfo ] || { printf 500; exit 0; }
 [[ " \$CACHED " = *" \${name%.narinfo} "* ]] && printf 200 || printf 404
 EOF
 chmod +x "$RUNNER_TEMP"/bin/*
@@ -34,16 +45,16 @@ job() {
   }' --args "$@"
 }
 
-# drv NAME SYSTEM real|cheap|fetch [INPUT[:OUTPUT]...]: one derivation as nix shows
-# it. "fetch" is a fixed-output one, which has no path in its outputs. A library
-# has a doc output as well.
+# drv NAME SYSTEM real|cheap|fetch|unknown [INPUT[:OUTPUT]...]: one derivation as nix
+# shows it. "fetch" is a fixed-output one, which has no path in its outputs, and
+# "unknown" has a path nowhere. A library has a doc output as well.
 drv() {
   jq -nc '$ARGS.positional as [$name, $system, $kind] | {($name + ".drv"): {
     system: $system,
     inputs: {drvs: ($ARGS.positional[3:] | map(split(":") | {(.[0] + ".drv"): {outputs: [.[1] // "out"]}}) | add // {})},
-    outputs: (if $kind == "fetch" then {out: {hash: "sha256-", method: "flat"}} else
+    outputs: (if $kind | IN("fetch", "unknown") then {out: {hash: "sha256-", method: "flat"}} else
       {out: {path: ($name + "-out")}} + if $name == "lib" then {doc: {path: "libdoc-doc"}} else {} end end),
-    env: ({out: "/nix/store/\($name)-out"} + if $kind == "cheap" then {preferLocalBuild: "1"} else {} end)
+    env: ({out: (if $kind == "unknown" then "/1rz4g4znpzjwh" else "/nix/store/\($name)-out" end)} + if $kind == "cheap" then {preferLocalBuild: "1"} else {} end)
   }}' --args "$@"
 }
 
@@ -154,7 +165,24 @@ expect "an output nobody asks for may be missing" "$none" \
 expect "an output somebody asks for may not" \
   $'linux none\nmac macos-15 aarch64-darwin: lib' \
   "$(job darwinConfigurations.mac $m system lib)" "$(drv system $m cheap lib:doc; drv lib $m real)"
+UNSEEN=lib
+expect "also when evaluation looked at another output only" \
+  $'linux none\nmac macos-15 aarch64-darwin: lib' \
+  "$(job darwinConfigurations.mac $m system apps path)" \
+  "$(drv system $m cheap apps path; drv apps $m cheap lib; drv path $m cheap lib:doc; drv lib $m real)"
+UNSEEN=broken
+fails "a dry run that fails" "no daemon" plan "$tool_job" "$tool_drv"
+UNSEEN=
+CACHED=tool
+expect "an error for what the plan does not need is no error" "$none" \
+  "$(job checks.$m.tool $m tool sick)" "$(drv tool $m real sick; drv sick $m real)"
+CACHED=
+fails "an error for what it needs" "tsnixcache answered 500 for /nix/store/sick-out" \
+  plan "$(job checks.$m.tool $m tool sick)" "$(drv tool $m real sick; drv sick $m real)"
 CACHED=down
+odd_job=$(job checks.$m.odd $m odd)
+expect "an output without a path is built, and not asked for" \
+  $'linux none\nmac macos-15 aarch64-darwin: odd' "$odd_job" "$(drv odd $m unknown)"
 fails "a cache that does not answer" "tsnixcache answered 000, curl error 7" plan "$tool_job" "$tool_drv"
 CACHED=broken
 fails "a cache that breaks off" "tsnixcache answered 200, curl error 18" plan "$tool_job" "$tool_drv"
