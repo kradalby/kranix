@@ -20,8 +20,30 @@
     , treefmt-nix
     , go
     }:
+    let
+      ciTools = pkgs: map pkgs.lib.getBin [
+        pkgs.bash
+        pkgs.coreutils
+        pkgs.curl
+        pkgs.findutils
+        pkgs.gnugrep
+        pkgs.gnused
+        pkgs.gnutar
+        pkgs.jq
+        pkgs.zstd
+      ];
+    in
     {
       lib = import ./lib/go.nix { inherit treefmt-nix; };
+
+      # What flake.yml runs its steps with, per runner as GitHub names them.
+      ciTools = nixpkgs.lib.mapAttrs
+        (_: system: toString (ciTools nixpkgs.legacyPackages.${system}))
+        {
+          Linux-X64 = "x86_64-linux";
+          Linux-ARM64 = "aarch64-linux";
+          macOS-ARM64 = "aarch64-darwin";
+        };
     }
     # eachDefaultSystem still lists x86_64-darwin, which nixpkgs 26.11 dropped:
     # evaluating any output for it throws.
@@ -73,15 +95,7 @@
         }
         # The same on every system, so one is enough.
         // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
-          ci-plan = pkgs.runCommand "ci-plan" { nativeBuildInputs = [ pkgs.yq-go ]; } ''
-            # The jq of the ubuntu-24.04 runners, which parses less than a new one.
-            install -D ${
-              pkgs.fetchurl {
-                url = "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-amd64";
-                hash = "sha256-WULJsJNOUQ7mHrPjAnPxs/4lkN+TkzqT18WLgdGcj/U=";
-              }
-            } bin/jq
-            PATH=$PWD/bin:$PATH
+          ci-plan = pkgs.runCommand "ci-plan" { nativeBuildInputs = ciTools pkgs ++ [ pkgs.yq-go ]; } ''
             bash ${./tests/plan.sh} ${./.github/workflows/flake.yml}
             touch $out
           '';

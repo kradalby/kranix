@@ -167,6 +167,9 @@ Require `nix / result` in branch rules; the other job names follow the flake.
 Builds read the Actions cache first, then tsnixcache. Only pushes to `main` upload to
 tsnixcache, and those builds skip the Actions cache, because its contents are unsigned.
 
+The steps take their tools (`ciTools`, nix-eval-jobs) from kranix's `flake.lock`, not from
+the runner image. Only bash is the runner's until nix is there.
+
 Inputs, both optional: `systems` limits what is built, for example
 `aarch64-linux aarch64-darwin`. `raspberry-pi-cache: true` also trusts the
 nixos-raspberrypi cache, for flakes with a Pi.

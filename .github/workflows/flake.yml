@@ -56,6 +56,7 @@ jobs:
       actions: read
       id-token: write
     outputs:
+      tools: ${{ steps.tools.outputs.paths }}
       linux: ${{ steps.rows.outputs.linux }}
       mac: ${{ steps.rows.outputs.mac }}
     steps:
@@ -96,6 +97,25 @@ jobs:
             ${{ runner.os == 'Linux' && runner.arch == 'ARM64' && 'extra-system-features = kvm' || '' }}
             extra-substituters = ${{ env.TS_CLIENT_ID != '' && 'http://tsnixcache?priority=35' || 'https://cache.nixos.org' }} ${{ inputs.raspberry-pi-cache && 'https://nixos-raspberrypi.cachix.org' || '' }}
             extra-trusted-public-keys = tsnixcache:Chid5Mll6U8ZUCio/j4KqxgtIeqPxH8Duqpz96TU4Es= ${{ inputs.raspberry-pi-cache && 'nixos-raspberrypi.cachix.org-1:4iMO9LXa8BqhU+Rpg6LQKiGa2lsNh/j2oiYLNOQ5sPI=' || '' }}
+      # From kranix's own lock, so the runner image cannot change what a step does.
+      # As store paths: only this job has to evaluate nixpkgs for them.
+      - name: Pick tools
+        id: tools
+        env:
+          KRANIX: github:${{ job.workflow_repository }}/${{ job.workflow_sha }}
+        run: |
+          echo "KRANIX=$KRANIX" >> "$GITHUB_ENV"
+          tools=$(nix eval --json "$KRANIX#ciTools")
+          echo "TOOLS=$tools" >> "$GITHUB_ENV"
+          echo "paths=$tools" >> "$GITHUB_OUTPUT"
+      - &tools
+        name: Use our own tools
+        env:
+          PATHS: ${{ fromJSON(env.TOOLS)[format('{0}-{1}', runner.os, runner.arch)] }}
+        run: |
+          read -ra paths <<< "$PATHS"
+          nix build --no-link "${paths[@]}"
+          printf '%s/bin\n' "${paths[@]}" >> "$GITHUB_PATH"
       # Without tsnixcache everything looks missing, and every runner starts.
       #
       # When publishing, substitute from signed caches only: keep the list from
@@ -160,9 +180,8 @@ jobs:
           sed -i "s/@systems@/${systems[*]}/" "$RUNNER_TEMP/select.nix"
           cat > "$RUNNER_TEMP/eval-jobs" <<'EOF'
           #!/usr/bin/env bash
-          # A release branch: the plan below depends on what neededBuilds means.
           set -o pipefail
-          nix run github:NixOS/nixpkgs/nixos-26.11#nix-eval-jobs -- --workers 4 --max-memory-size 3072 \
+          nix run --inputs-from "$KRANIX" nixpkgs#nix-eval-jobs -- --workers 4 --max-memory-size 3072 \
             --select "$(cat "$RUNNER_TEMP/select.nix")" "$@" | tee "$RUNNER_TEMP/jobs.jsonl"
           EOF
           chmod +x "$RUNNER_TEMP/eval-jobs"
@@ -321,6 +340,7 @@ jobs:
       matrix: ${{ fromJSON(needs.eval.outputs.linux) }}
     env: &build-env
       INSTALLABLES: ${{ matrix.installables }}
+      TOOLS: ${{ needs.eval.outputs.tools }}
     steps: &build
       # Some package tests need them. NixOS allows them; Ubuntu's AppArmor does not.
       - name: Allow user namespaces
@@ -328,6 +348,7 @@ jobs:
         run: sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
       - *tailnet
       - *nix
+      - *tools
       - *caches
       - uses: Mic92/hestia@v3.2.0
         with:
@@ -389,13 +410,20 @@ jobs:
     timeout-minutes: 5
     permissions: {}
     steps:
+      # Plain bash, because this job has no nix.
       - env:
-          NEEDS: ${{ toJSON(needs) }}
+          EVAL: ${{ needs.eval.result }}
+          LINUX_PLAN: ${{ needs.eval.outputs.linux }}
+          LINUX: ${{ needs.linux.result }}
+          MAC_PLAN: ${{ needs.eval.outputs.mac }}
+          MAC: ${{ needs.mac.result }}
         run: |
-          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
-          jq -e '
-            def matches($plan): .result == ($plan | if . == null or . == "" then "a plan" elif . == "none" then "skipped" else "success" end);
-            .eval as $eval | $eval.result == "success"
-              and (.linux | matches($eval.outputs.linux))
-              and (.mac | matches($eval.outputs.mac))
-          ' <<< "$NEEDS"
+          echo "eval: $EVAL, linux: $LINUX, mac: $MAC"
+          stage() {
+            case $1 in
+              "") return 1 ;;
+              none) [ "$2" = skipped ] ;;
+              *) [ "$2" = success ] ;;
+            esac
+          }
+          [ "$EVAL" = success ] && stage "$LINUX_PLAN" "$LINUX" && stage "$MAC_PLAN" "$MAC"

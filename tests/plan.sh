@@ -208,17 +208,15 @@ fails "a typo in systems" "unknown system" systems aarch64-linuz ""
 
 # result EVAL LINUX-PLAN LINUX MAC-PLAN MAC
 result() {
-  NEEDS=$(jq -nc '$ARGS.positional as [$eval, $lp, $linux, $mp, $mac] | {
-    eval: {result: $eval, outputs: ({linux: $lp, mac: $mp} | with_entries(select(.value != "")))},
-    linux: {result: $linux}, mac: {result: $mac}}' --args "$@") run result
+  EVAL=$1 LINUX_PLAN=$2 LINUX=$3 MAC_PLAN=$4 MAC=$5 run result
 }
 
-# red NAME RESULT...: jq says false, as opposed to not working
+# red NAME RESULT...: the step says no, as opposed to not working
 red() {
   local name=$1 out status=0
   shift
   out=$(result "$@" 2>&1) || status=$?
-  if [ "$status" != 1 ] || [ "${out##*$'\n'}" != false ]; then echo "FAIL $name: $status $out"; exit 1; fi
+  if [ "$status" != 1 ] || [ "$(wc -l <<<"$out")" != 1 ]; then echo "FAIL $name: $status $out"; exit 1; fi
   echo "ok $name"
 }
 
@@ -228,4 +226,5 @@ red "red when evaluation failed" failure "" skipped "" skipped
 red "red when evaluation failed after planning" failure none skipped none skipped
 red "red when linux failed" success '{}' failure '{}' skipped
 red "red when a planned job did not run" success none skipped '{}' skipped
+red "red when a job nobody planned failed" success none failure none skipped
 red "red when a plan got lost" success "" skipped none skipped
