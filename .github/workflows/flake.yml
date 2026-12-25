@@ -95,20 +95,21 @@ jobs:
             ${{ runner.os == 'Linux' && runner.arch == 'ARM64' && 'extra-system-features = kvm' || '' }}
             extra-substituters = ${{ env.TS_CLIENT_ID != '' && 'http://tsnixcache?priority=35' || 'https://cache.nixos.org' }} ${{ inputs.raspberry-pi-cache && 'https://nixos-raspberrypi.cachix.org' || '' }}
             extra-trusted-public-keys = tsnixcache:Chid5Mll6U8ZUCio/j4KqxgtIeqPxH8Duqpz96TU4Es= ${{ inputs.raspberry-pi-cache && 'nixos-raspberrypi.cachix.org-1:4iMO9LXa8BqhU+Rpg6LQKiGa2lsNh/j2oiYLNOQ5sPI=' || '' }}
-      # Without it everything looks missing, and every runner starts.
-      - &cache
-        name: Check that tsnixcache is in use
-        if: env.TS_CLIENT_ID != ''
-        run: |
-          nix config show substituters | grep -F http://tsnixcache
-          nix store info --store http://tsnixcache
+      # Without tsnixcache everything looks missing, and every runner starts.
+      #
       # When publishing, substitute from signed caches only: keep the list from
       # before hestia adds itself. Any workflow on main can write to the Actions
       # cache, and the fleet trusts what gets published.
-      - &signed
-        name: Leave the Actions cache out when publishing
-        if: env.PUBLISH == 'true'
-        run: echo "NIX_CONFIG=substituters = $(nix config show substituters)" >> "$GITHUB_ENV"
+      - &caches
+        name: Check the caches
+        if: env.TS_CLIENT_ID != ''
+        run: |
+          caches=$(nix config show substituters)
+          grep -F http://tsnixcache <<< "$caches"
+          nix store info --store http://tsnixcache
+          if [ "$PUBLISH" = true ]; then
+            echo "NIX_CONFIG=substituters = $caches" >> "$GITHUB_ENV"
+          fi
       - uses: Mic92/hestia@v3.2.0
         with:
           version: v3.2.0
@@ -148,13 +149,14 @@ jobs:
           // pick "darwinConfigurations" (hosts (c: c.system))
           // pick "homeConfigurations" (hosts (c: c.activationPackage))
           EOF
-          for s in $SYSTEMS; do
+          read -r -d '' -a systems <<< "$SYSTEMS" || true
+          for s in "${systems[@]}"; do
             case $s in
               x86_64-linux | aarch64-linux | aarch64-darwin) ;;
               *) echo "::error::unknown system in the systems input: $s"; exit 1 ;;
             esac
           done
-          sed -i "s/@systems@/$SYSTEMS/" "$RUNNER_TEMP/select.nix"
+          sed -i "s/@systems@/${systems[*]}/" "$RUNNER_TEMP/select.nix"
           cat > "$RUNNER_TEMP/eval-jobs" <<'EOF'
           #!/usr/bin/env bash
           # A release branch: the plan below depends on what neededBuilds means.
@@ -199,14 +201,29 @@ jobs:
               checks: (map(select(.attr | startswith("checks.")) | .drvPath) | unique),
               inspect: (map(.drvPath, .neededBuilds[]) | unique)
             }' <<< "$MATRIX" > mac.json
-          jq -r '.inspect[]' mac.json | xargs -r nix derivation show | jq -s '
-            map((.derivations // .) | to_entries[] | {
+          jq -r '.inspect[]' mac.json | xargs -r nix derivation show | jq -s --slurpfile mac mac.json '
+            map((.derivations // .) | to_entries[] | .value as $drv | {
               drv: ("/nix/store/" + (.key | ltrimstr("/nix/store/"))),
-              system: .value.system,
-              cheap: ((.value.env.preferLocalBuild // .value.structuredAttrs.preferLocalBuild) | IN("1", true))
-            })' > drvs.json
+              system: $drv.system,
+              outputs: [$drv.outputs[].path // empty | "/nix/store/" + ltrimstr("/nix/store/")]
+            } | .left = (
+              .system == "aarch64-darwin" and (.drv | IN($mac[0].checks[]) | not)
+              and (($drv.env.preferLocalBuild // $drv.structuredAttrs.preferLocalBuild) | IN("1", true))
+            ))' > drvs.json
+          # nix-eval-jobs takes any error from a cache for a miss, so ask again
+          # before starting a runner. Here an error fails the step.
+          jq -r --arg tailnet "$TS_CLIENT_ID" '.[] | select($tailnet != "" and (.left | not)) | .outputs[]' drvs.json |
+            while read -r out; do
+              hash=${out#/nix/store/}
+              status=$(curl -s --retry 3 --max-time 60 -o /dev/null -w '%{http_code}' "http://tsnixcache/${hash%%-*}.narinfo") || true
+              case $status in
+                200) echo "$out" ;;
+                404) ;;
+                *) echo "::error::tsnixcache answered $status for $out" >&2; exit 1 ;;
+              esac
+            done > cached
           # An empty plan says "none", so that a lost output is not taken for one.
-          jq -n -r --slurpfile mac mac.json --slurpfile drvs drvs.json --slurpfile matrix <(echo "$MATRIX") '
+          jq -n -r --slurpfile mac mac.json --slurpfile drvs drvs.json --rawfile cached cached --slurpfile matrix <(echo "$MATRIX") '
             {
               "x86_64-linux": "ubuntu-24.04",
               "aarch64-linux": "ubuntu-24.04-arm",
@@ -217,7 +234,7 @@ jobs:
               os: ($os[.[0].system] // error("no runner for \(.[0].system): \(.[0].drvs[0])")),
               installables: (map(.drvs[]) | unique | map(. + "^*") | join(" "))
             };
-            $mac[0] as $mac | $drvs[0] as $drvs |
+            $mac[0] as $mac | $drvs[0] as $drvs | ($cached | split("\n")) as $cached |
             if ($drvs | length) != ($mac.inspect | length) then error("not every derivation was inspected") else . end |
 
             ($matrix[0].include | map(select(.system != "aarch64-darwin") |
@@ -226,7 +243,8 @@ jobs:
             ($drvs | map(
               # nix builds these itself, on any system
               select(.system != "builtin") |
-              select((.system == "aarch64-darwin" and .cheap and (.drv | IN($mac.checks[]) | not)) | not) |
+              select(.left | not) |
+              select(.outputs == [] or any(.outputs[]; IN($cached[]) | not)) |
               select(.drv | IN($planned[]) | not) |
               {system, drvs: [.drv]}
             )) as $found |
@@ -241,8 +259,7 @@ jobs:
             } | to_entries[] | "\(.key)=" + (if .value == [] then "none" else {include: .value} | tojson end)
           ' > plan
           tee -a "$GITHUB_OUTPUT" < plan
-          jq -r --slurpfile mac mac.json '.[] | select(.cheap and .system == "aarch64-darwin" and (.drv | IN($mac[0].checks[]) | not)) |
-            "left to the Mac that uses it: " + .drv' drvs.json
+          jq -r '.[] | select(.left) | "left to the Mac that uses it: " + .drv' drvs.json
       # Not hestia's own derivation hand-over: it deduplicates against packs
       # GitHub has evicted, so builds in a quiet repo cannot fetch them
       # (Mic92/hestia#196). As a plain cache, a miss only costs a rebuild.
@@ -285,8 +302,7 @@ jobs:
         run: sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
       - *tailnet
       - *nix
-      - *cache
-      - *signed
+      - *caches
       - uses: Mic92/hestia@v3.2.0
         with:
           version: v3.2.0

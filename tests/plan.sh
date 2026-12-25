@@ -1,10 +1,10 @@
 # Runs steps of flake.yml on small cases: which runners it plans, and when the
-# result is green. nix is a stub that prints canned derivations, so no case needs
-# a Mac, a store or a network.
+# result is green. nix and curl are stubs, so no case needs a Mac, a store or a
+# network.
 # usage: plan.sh path/to/flake.yml
 set -euo pipefail
 
-export RUNNER_TEMP GITHUB_OUTPUT MATRIX
+export RUNNER_TEMP GITHUB_OUTPUT MATRIX TS_CLIENT_ID=id CACHED=
 RUNNER_TEMP=$(mktemp -d)
 GITHUB_OUTPUT=$RUNNER_TEMP/output
 yq -r '.jobs.eval.steps[] | select(.id == "rows").run' "$1" >"$RUNNER_TEMP/step"
@@ -13,7 +13,15 @@ yq -r '.jobs.result.steps[0].run' "$1" >"$RUNNER_TEMP/result"
 
 mkdir "$RUNNER_TEMP/bin"
 printf '#!%s\ncat "$RUNNER_TEMP/show"\n' "$BASH" >"$RUNNER_TEMP/bin/nix"
-chmod +x "$RUNNER_TEMP/bin/nix"
+# tsnixcache holds the outputs named in CACHED, or is down.
+cat >"$RUNNER_TEMP/bin/curl" <<EOF
+#!$BASH
+[ "\$CACHED" != down ] || { printf 000; exit 7; }
+name=\${!#}
+name=\${name#http://tsnixcache/}
+[[ " \$CACHED " = *" \${name%.narinfo} "* ]] && printf 200 || printf 404
+EOF
+chmod +x "$RUNNER_TEMP"/bin/*
 PATH=$RUNNER_TEMP/bin:$PATH
 
 # job ATTR SYSTEM NAME [NEEDED...]: one line of nix-eval-jobs output
@@ -28,6 +36,7 @@ job() {
 drv() {
   jq -nc '{($ARGS.positional[0] + ".drv"): {
     system: $ARGS.positional[1],
+    outputs: {out: {path: ($ARGS.positional[0] + "-out")}},
     env: (if $ARGS.positional[2] then {preferLocalBuild: "1"} else {} end)
   }}' --args "$@"
 }
@@ -56,6 +65,14 @@ expect() {
     exit 1
   fi
   echo "ok $1"
+}
+
+# passes NAME COMMAND...
+passes() {
+  local name=$1
+  shift
+  "$@" || { echo "FAIL $name"; exit 1; }
+  echo "ok $name"
 }
 
 # fails NAME MESSAGE COMMAND...: the command fails, and says why
@@ -112,19 +129,40 @@ fails "an output of an unknown system" "no runner for riscv64-linux" \
 fails "a derivation nobody could inspect" "not every derivation was inspected" \
   plan "$(job darwinConfigurations.mac $m system tool)" "$(drv system $m cheap)"
 
-systems() { SYSTEMS=$1 run evaluator; }
-systems "" && systems "$l $m" && echo "ok known systems"
-fails "a typo in systems" "unknown system" systems aarch64-linuz
+CACHED=tool
+expect "a build that evaluation wrongly missed needs no runner" "$none" \
+  "$(job darwinConfigurations.mac $m system tool)" "$(drv system $m cheap; drv tool $m)"
+CACHED=down
+fails "a cache that does not answer" "tsnixcache answered 000" \
+  plan "$(job darwinConfigurations.mac $m system tool)" "$(drv system $m cheap; drv tool $m)"
+CACHED=
+
+# systems INPUT WANT: the selector gets the input as single-spaced words
+systems() { SYSTEMS=$1 run evaluator && grep -qF "(split \" +\" \"$2\")" "$RUNNER_TEMP/select.nix"; }
+passes "no systems" systems "" ""
+passes "systems with other whitespace" systems $'aarch64-linux\taarch64-darwin \n' "$l $m"
+fails "a typo in systems" "unknown system" systems aarch64-linuz ""
 
 # result EVAL LINUX-PLAN LINUX MAC-PLAN MAC
 result() {
   NEEDS=$(jq -nc '$ARGS.positional as [$eval, $lp, $linux, $mp, $mac] | {
     eval: {result: $eval, outputs: ({linux: $lp, mac: $mp} | with_entries(select(.value != "")))},
-    linux: {result: $linux}, mac: {result: $mac}}' --args "$@") run result >/dev/null
+    linux: {result: $linux}, mac: {result: $mac}}' --args "$@") run result
 }
-result success none skipped none skipped && echo "ok green when nothing was missing"
-result success '{}' success '{}' success && echo "ok green when everything passed"
-fails "red when evaluation failed" "" result failure "" skipped "" skipped
-fails "red when linux failed" "" result success '{}' failure '{}' skipped
-fails "red when a planned job did not run" "" result success none skipped '{}' skipped
-fails "red when a plan got lost" "" result success "" skipped none skipped
+
+# red NAME RESULT...: jq says false, as opposed to not working
+red() {
+  local name=$1 out status=0
+  shift
+  out=$(result "$@" 2>&1) || status=$?
+  if [ "$status" != 1 ] || [ "${out##*$'\n'}" != false ]; then echo "FAIL $name: $status $out"; exit 1; fi
+  echo "ok $name"
+}
+
+passes "green when nothing was missing" result success none skipped none skipped
+passes "green when everything passed" result success '{}' success '{}' success
+red "red when evaluation failed" failure "" skipped "" skipped
+red "red when evaluation failed after planning" failure none skipped none skipped
+red "red when linux failed" success '{}' failure '{}' skipped
+red "red when a planned job did not run" success none skipped '{}' skipped
+red "red when a plan got lost" success "" skipped none skipped
