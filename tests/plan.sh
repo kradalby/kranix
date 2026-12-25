@@ -4,7 +4,7 @@
 # usage: plan.sh path/to/flake.yml
 set -euo pipefail
 
-export RUNNER_TEMP GITHUB_OUTPUT MATRIX TS_CLIENT_ID=id CACHED= UNSEEN=
+export RUNNER_TEMP GITHUB_OUTPUT MATRIX TS_CLIENT_ID=id CACHED= UNSEEN= FETCHED=
 RUNNER_TEMP=$(mktemp -d)
 GITHUB_OUTPUT=$RUNNER_TEMP/output
 yq -r '.jobs.eval.steps[] | select(.id == "rows").run' "$1" >"$RUNNER_TEMP/step"
@@ -13,12 +13,18 @@ yq -r '.jobs.result.steps[0].run' "$1" >"$RUNNER_TEMP/result"
 
 mkdir "$RUNNER_TEMP/bin"
 printf '#!%s\ncat "$RUNNER_TEMP/show"\n' "$BASH" >"$RUNNER_TEMP/bin/nix"
-# The dry run also finds what is in UNSEEN, which nix-eval-jobs did not.
+# The dry run also finds what is in UNSEEN, which nix-eval-jobs did not, and can
+# fetch the output named in FETCHED.
 cat >"$RUNNER_TEMP/bin/nix-store" <<EOF
 #!$BASH
 [ "\$UNSEEN" != broken ] || { echo "error: no daemon" >&2; exit 1; }
+shift 2
 { echo "these derivations will be built:"
-  jq -r '"  " + .neededBuilds[]' "$RUNNER_TEMP/jobs.jsonl"
+  for root; do
+    [ "\$root" = "/nix/store/\$FETCHED.drv" ] ||
+      jq -r --arg root "\$root" 'select(.drvPath == \$root) | "  " + (.drvPath, .neededBuilds[])' "$RUNNER_TEMP/jobs.jsonl"
+  done
+  [ "\$UNSEEN" != dangling ] || { echo "don't know how to build these paths:"; echo "  /nix/store/dangling"; exit 0; }
   [ -z "\$UNSEEN" ] || echo "  /nix/store/\$UNSEEN.drv"
   echo "these paths will be fetched:"
   echo "  /nix/store/bash"; } >&2
@@ -32,6 +38,7 @@ cat >"$RUNNER_TEMP/bin/curl" <<EOF
 name=\${!#}
 name=\${name#http://tsnixcache/}
 [ "\$name" != sick.narinfo ] || { printf 500; exit 0; }
+[ "\$name" != slow.narinfo ] || { printf 000; exit 28; }
 [[ " \$CACHED " = *" \${name%.narinfo} "* ]] && printf 200 || printf 404
 EOF
 chmod +x "$RUNNER_TEMP"/bin/*
@@ -172,10 +179,15 @@ expect "also when evaluation looked at another output only" \
   "$(drv system $m cheap apps path; drv apps $m cheap lib; drv path $m cheap lib:doc; drv lib $m real)"
 UNSEEN=broken
 fails "a dry run that fails" "no daemon" plan "$tool_job" "$tool_drv"
+UNSEEN=dangling
+fails "a cache with a path that needs a lost one" "don't know how to build" plan "$tool_job" "$tool_drv"
 UNSEEN=
+FETCHED=tool
+expect "an output that another cache has needs no runner" "$none" "$(job packages.$m.tool $m tool)" ""
+FETCHED=
 CACHED=tool
 expect "an error for what the plan does not need is no error" "$none" \
-  "$(job checks.$m.tool $m tool sick)" "$(drv tool $m real sick; drv sick $m real)"
+  "$(job checks.$m.tool $m tool sick slow)" "$(drv tool $m real sick slow; drv sick $m real; drv slow $m real)"
 CACHED=
 fails "an error for what it needs" "tsnixcache answered 500 for /nix/store/sick-out" \
   plan "$(job checks.$m.tool $m tool sick)" "$(drv tool $m real sick; drv sick $m real)"
@@ -183,9 +195,9 @@ CACHED=down
 odd_job=$(job checks.$m.odd $m odd)
 expect "an output without a path is built, and not asked for" \
   $'linux none\nmac macos-15 aarch64-darwin: odd' "$odd_job" "$(drv odd $m unknown)"
-fails "a cache that does not answer" "tsnixcache answered 000, curl error 7" plan "$tool_job" "$tool_drv"
+fails "a cache that does not answer" "tsnixcache answered 000/curl-7" plan "$tool_job" "$tool_drv"
 CACHED=broken
-fails "a cache that breaks off" "tsnixcache answered 200, curl error 18" plan "$tool_job" "$tool_drv"
+fails "a cache that breaks off" "tsnixcache answered 200/curl-18" plan "$tool_job" "$tool_drv"
 CACHED=
 
 # systems INPUT WANT: the selector gets the input as single-spaced words
