@@ -80,6 +80,9 @@ jobs:
       # priority: after hestia (30), which sits next to the runner, and before
       # cache.nixos.org (40).
       #
+      # connect-timeout: nix ignores a cache for a minute after one timeout, and
+      # then all it holds looks missing. A busy tsnixcache needs more than 5s.
+      #
       # kvm: arm runners have none. qemu falls back to emulation by itself; only
       # nix's feature gate refuses to start the test.
       - &nix
@@ -87,7 +90,7 @@ jobs:
         with:
           github-token: ${{ github.job == 'eval' && github.token || '' }}
           extra-conf: |
-            connect-timeout = 5
+            connect-timeout = 60
             fallback = true
             ${{ runner.os == 'Linux' && runner.arch == 'ARM64' && 'extra-system-features = kvm' || '' }}
             extra-substituters = ${{ env.TS_CLIENT_ID != '' && 'http://tsnixcache?priority=35' || 'https://cache.nixos.org' }} ${{ inputs.raspberry-pi-cache && 'https://nixos-raspberrypi.cachix.org' || '' }}
