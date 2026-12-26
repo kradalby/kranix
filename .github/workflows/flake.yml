@@ -95,6 +95,9 @@ jobs:
       # connect-timeout: nix ignores a cache for a minute after one timeout, and
       # then all it holds looks missing. A busy tsnixcache needs more than 5s.
       #
+      # tarball-ttl: nix downloads a locked input again when its copy is older than
+      # an hour, so without this the restored flake inputs would go unused.
+      #
       # kvm: arm runners have none. qemu falls back to emulation by itself; only
       # nix's feature gate refuses to start the test.
       - &nix
@@ -105,6 +108,7 @@ jobs:
             connect-timeout = 60
             fallback = true
             always-allow-substitutes = true
+            tarball-ttl = 4294967295
             ${{ runner.os == 'Linux' && runner.arch == 'ARM64' && 'extra-system-features = kvm' || '' }}
             extra-substituters = ${{ env.TS_CLIENT_ID != '' && 'http://tsnixcache?priority=35' || 'https://cache.nixos.org' }} ${{ inputs.raspberry-pi-cache && 'https://nixos-raspberrypi.cachix.org' || '' }}
             extra-trusted-public-keys = tsnixcache:Chid5Mll6U8ZUCio/j4KqxgtIeqPxH8Duqpz96TU4Es= ${{ inputs.raspberry-pi-cache && 'nixos-raspberrypi.cachix.org-1:4iMO9LXa8BqhU+Rpg6LQKiGa2lsNh/j2oiYLNOQ5sPI=' || '' }}
