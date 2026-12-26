@@ -20,8 +20,30 @@
     , treefmt-nix
     , go
     }:
+    let
+      ciTools = pkgs: map pkgs.lib.getBin [
+        pkgs.bash
+        pkgs.coreutils
+        pkgs.curl
+        pkgs.findutils
+        pkgs.gnugrep
+        pkgs.gnused
+        pkgs.gnutar
+        pkgs.jq
+        pkgs.zstd
+      ];
+    in
     {
       lib = import ./lib/go.nix { inherit treefmt-nix; };
+
+      # What flake.yml runs its steps with, per runner as GitHub names them.
+      ciTools = nixpkgs.lib.mapAttrs
+        (_: system: toString (ciTools nixpkgs.legacyPackages.${system}))
+        {
+          Linux-X64 = "x86_64-linux";
+          Linux-ARM64 = "aarch64-linux";
+          macOS-ARM64 = "aarch64-darwin";
+        };
     }
     # eachDefaultSystem still lists x86_64-darwin, which nixpkgs 26.11 dropped:
     # evaluating any output for it throws.
