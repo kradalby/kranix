@@ -59,6 +59,7 @@ jobs:
       tools: ${{ steps.tools.outputs.paths }}
       linux: ${{ steps.rows.outputs.linux }}
       mac: ${{ steps.rows.outputs.mac }}
+      uploader: ${{ steps.uploader.outputs.drvs }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -380,13 +381,30 @@ jobs:
                   "| \(.name) | \(.os) | \($builds[:5] | join(", "))\(if ($builds | length) > 5 then " and \(($builds | length) - 5) more" else "" end) |")
               end'
           } >> "$GITHUB_STEP_SUMMARY"
+      # As derivations, so that a runner can build it when no cache has it.
+      - name: Pick uploader
+        id: uploader
+        if: env.PUBLISH == 'true' && (steps.rows.outputs.linux != 'none' || steps.rows.outputs.mac != 'none')
+        run: |
+          drvs=$(nix eval --json github:kradalby/tsnixcache/2e635ee367ff443580e8a003b90ae4592b14ad1c#packages --apply '
+            packages: builtins.mapAttrs (_: system: packages.${system}.default.drvPath) {
+              Linux-X64 = "x86_64-linux";
+              Linux-ARM64 = "aarch64-linux";
+              macOS-ARM64 = "aarch64-darwin";
+            }')
+          echo "drvs=$drvs" >> "$GITHUB_OUTPUT"
       # Not hestia's own derivation hand-over: it deduplicates against packs
       # GitHub has evicted, so builds in a quiet repo cannot fetch them
       # (Mic92/hestia#196). As a plain cache, a miss only costs a rebuild.
       - name: Export derivations
         if: steps.rows.outputs.linux != 'none' || steps.rows.outputs.mac != 'none'
+        env:
+          UPLOADER: ${{ steps.uploader.outputs.drvs || '{}' }}
         run: |
-          sed 's/^[a-z]*=//; /^none$/d' "$RUNNER_TEMP/plan" | jq -r '.include[].installables | split(" ")[] | rtrimstr("^*")' |
+          {
+            sed 's/^[a-z]*=//; /^none$/d' "$RUNNER_TEMP/plan" | jq -r '.include[].installables | split(" ")[] | rtrimstr("^*")'
+            jq -r '.[]' <<< "$UPLOADER"
+          } |
             nix copy --stdin --quiet --to "file://$RUNNER_TEMP/drvs?compression=none"
           tar -C "$RUNNER_TEMP" -c drvs | zstd -q > "$RUNNER_TEMP/drvs.tar.zst"
       - if: steps.rows.outputs.linux != 'none' || steps.rows.outputs.mac != 'none'
@@ -434,11 +452,29 @@ jobs:
           name: drvs
           path: ${{ runner.temp }}
       - name: Import derivations
+        env: &uploader
+          UPLOADER: ${{ fromJSON(needs.eval.outputs.uploader || '{}')[format('{0}-{1}', runner.os, runner.arch)] }}
         run: |
           zstd -dc "$RUNNER_TEMP/drvs.tar.zst" | tar -C "$RUNNER_TEMP" -x
           read -ra installables <<< "$INSTALLABLES"
-          nix copy --quiet --no-check-sigs --from "file://$RUNNER_TEMP/drvs" "${installables[@]%^\*}"
+          nix copy --quiet --no-check-sigs --from "file://$RUNNER_TEMP/drvs" "${installables[@]%^\*}" ${UPLOADER:+"$UPLOADER"}
           rm -r "$RUNNER_TEMP/drvs" "$RUNNER_TEMP/drvs.tar.zst"
+      # Uploads each path as soon as it is built, so a deploy need not wait for the
+      # whole job, and a job that dies keeps what it finished. It also uploads
+      # itself, so only the first runner of a system has to build it.
+      - name: Start uploads to tsnixcache
+        if: env.PUBLISH == 'true'
+        env: *uploader
+        run: |
+          uploader=$(nix build --no-link --print-out-paths "$UPLOADER^out")
+          echo "$uploader/bin" >> "$GITHUB_PATH"
+          PATH=$uploader/bin:$PATH
+          session=$(mktemp -d "$RUNNER_TEMP/tsnixcache.XXXXXX")
+          echo "TSNIXCACHE_SESSION=$session" >> "$GITHUB_ENV"
+          nohup tsnixcache watch --to http://tsnixcache --state-dir "$session/state" \
+            --pid-file "$session/watch.pid" --drain-timeout 0 > "$session/watch.log" 2>&1 &
+          tsnixcache wait-for --ready --timeout 60s --pid-file "$session/watch.pid" > "$session/token"
+          tsnixcache push --to http://tsnixcache "$uploader"
       - name: Build
         id: build
         # Below the job limit, so that a build that runs out of time is uploaded.
@@ -446,20 +482,22 @@ jobs:
         run: |
           read -ra installables <<< "$INSTALLABLES"
           nix build -L --keep-going --no-link "${installables[@]}"
-      # After a failure too, and with everything built here (ultimate), so the next
-      # run does not start over.
+      # After a failure too, so the next run does not start over. The push is for
+      # requested outputs that came from another cache: the watcher skips those.
       - name: Upload to tsnixcache
-        if: ${{ !cancelled() && env.PUBLISH == 'true' && steps.build.outcome != 'skipped' }}
+        if: ${{ !cancelled() && env.TSNIXCACHE_SESSION != '' }}
         env:
           BUILD: ${{ steps.build.outcome }}
         run: |
+          trap 'cat "$TSNIXCACHE_SESSION/watch.log"' EXIT
           read -ra installables <<< "$INSTALLABLES"
-          nix path-info --all --json --json-format 1 |
-            jq -r 'to_entries[] | select(.value.ultimate and (.key | endswith(".drv") | not)) | .key' > "$RUNNER_TEMP/paths"
+          pushed=0
           if [ "$BUILD" = success ]; then
-            nix path-info "${installables[@]}" >> "$RUNNER_TEMP/paths"
+            nix path-info "${installables[@]}" | tsnixcache push --to http://tsnixcache -- - || pushed=$?
           fi
-          nix copy --to 'http://tsnixcache?compression=zstd' --stdin < "$RUNNER_TEMP/paths"
+          tsnixcache wait-for --stop --timeout 0 --pid-file-timeout 10s \
+            --pid-file "$TSNIXCACHE_SESSION/watch.pid" --session "$(cat "$TSNIXCACHE_SESSION/token")"
+          exit "$pushed"
 
   # After Linux: a Mac cannot build the Linux parts it may need, and a commit
   # that fails on Linux should not cost one.

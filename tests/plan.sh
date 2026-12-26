@@ -13,6 +13,7 @@ yq -r '.jobs.eval.steps[] | select(.name == "Write selector").run' "$1" >"$RUNNE
 yq -r '.jobs.eval.steps[] | select(.name == "Evaluate").run' "$1" >"$RUNNER_TEMP/evaluate"
 yq -r '.jobs.eval.steps[] | select(.name == "Look for the outputs in the caches").run' "$1" >"$RUNNER_TEMP/look"
 yq -r '.jobs.result.steps[0].run' "$1" >"$RUNNER_TEMP/result"
+yq -r 'explode(.) | .jobs.linux.steps[] | select(.name == "Upload to tsnixcache").run' "$1" >"$RUNNER_TEMP/upload"
 
 mkdir "$RUNNER_TEMP/bin"
 cat >"$RUNNER_TEMP/bin/nix" <<EOF
@@ -271,3 +272,27 @@ red "red when linux failed" success '{}' failure '{}' skipped
 red "red when a planned job did not run" success none skipped '{}' skipped
 red "red when a job nobody planned failed" success none failure none skipped
 red "red when a plan got lost" success "" skipped none skipped
+
+# upload BUILD PUSH-STATUS WATCH-STATUS: the last step of a build. It must always
+# stop the watcher, which is what uploads the rest.
+cat >"$RUNNER_TEMP/bin/tsnixcache" <<EOF
+#!$BASH
+echo "\$1" >>"$RUNNER_TEMP/calls"
+[ "\$1" = push ] && { cat >/dev/null; exit "\$PUSH"; }
+exit "\$WATCH"
+EOF
+chmod +x "$RUNNER_TEMP/bin/tsnixcache"
+touch "$RUNNER_TEMP/watch.log" "$RUNNER_TEMP/token"
+upload() {
+  : >"$RUNNER_TEMP/calls"
+  BUILD=$1 PUSH=$2 WATCH=$3 INSTALLABLES=a TSNIXCACHE_SESSION=$RUNNER_TEMP run upload
+}
+calls() { [ "$(paste -sd ' ' "$RUNNER_TEMP/calls")" = "$1" ]; }
+
+passes "uploads after a build" upload success 0 0
+passes "pushes, then stops the watcher" calls "push wait-for"
+passes "uploads after a failed build" upload failure 0 0
+passes "only stops the watcher" calls "wait-for"
+fails "a failed push" "" upload success 1 0
+passes "stops the watcher anyway" calls "push wait-for"
+fails "a failed watcher" "" upload success 0 1
