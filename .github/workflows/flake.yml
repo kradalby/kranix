@@ -54,7 +54,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        order: [cold kept nosync, kept nosync cold, nosync cold kept]
+        order: [cold-3072 cold-3584 kept-3072 kept-3584, cold-3584 kept-3584 cold-3072 kept-3072, kept-3072 cold-3072 kept-3584 cold-3584, kept-3584 kept-3072 cold-3584 cold-3072]
     permissions:
       contents: read
       actions: read
@@ -212,20 +212,13 @@ jobs:
             sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
           }
           for v in $ORDER; do
-            rm -rf ~/.cache/nix "$RUNNER_TEMP/drvs"
-            [ "$v" = cold ] || cp -r "$RUNNER_TEMP/seed" ~/.cache/nix
-            sudo cp "$RUNNER_TEMP/nix.conf" /etc/nix/nix.conf
-            [ "$v" != nosync ] || printf '\nfsync-metadata = false\n' | sudo tee -a /etc/nix/nix.conf > /dev/null
-            sudo systemctl restart nix-daemon
+            rm -rf ~/.cache/nix
+            [[ $v = cold* ]] || cp -r "$RUNNER_TEMP/seed" ~/.cache/nix
             fresh
             t=$(ms)
-            "$RUNNER_TEMP/nej/bin/nix-eval-jobs" --workers 4 --max-memory-size 3072 \
-              --select "$(cat "$RUNNER_TEMP/select.nix")" --flake . --meta --force-recurse 2> "$RUNNER_TEMP/err" > "$RUNNER_TEMP/out"
-            e=$(( $(ms) - t )); t=$(ms)
-            jq -r .drvPath "$RUNNER_TEMP/out" | nix copy --stdin --quiet --to "file://$RUNNER_TEMP/drvs?compression=none"
-            x=$(( $(ms) - t ))
-            fresh
-            t=$(ms)
-            jq -r .drvPath "$RUNNER_TEMP/out" | nix copy --stdin --quiet --no-check-sigs --from "file://$RUNNER_TEMP/drvs"
-            echo "RESULT $v eval $e export $x import $(( $(ms) - t )) ms, killed $(grep -c 'killing worker' "$RUNNER_TEMP/err" || true), unpacked $(grep -c 'into the Git cache' "$RUNNER_TEMP/err" || true), drvs $(jq -r .drvPath "$RUNNER_TEMP/out" | sort | sha256sum | cut -c1-8)"
+            "$RUNNER_TEMP/nej/bin/nix-eval-jobs" --workers 4 --max-memory-size ${v#*-} \
+              --option tarball-ttl 4294967295 --select "$(cat "$RUNNER_TEMP/select.nix")" --flake . --meta --force-recurse 2> "$RUNNER_TEMP/err" > "$RUNNER_TEMP/out"
+            e=$(( $(ms) - t ))
+            grep 'killing worker' "$RUNNER_TEMP/err" | sed 's/^/RESULT  /' || true
+            echo "RESULT $v eval $e ms, killed $(grep -c 'killing worker' "$RUNNER_TEMP/err" || true), unpacked $(grep -c 'into the Git cache' "$RUNNER_TEMP/err" || true), drvs $(jq -r .drvPath "$RUNNER_TEMP/out" | sort | sha256sum | cut -c1-8)"
           done
