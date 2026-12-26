@@ -139,6 +139,61 @@ does not, and the two disagree. `settings.formatter.prettier.options =
 [RFC 166]: https://github.com/NixOS/rfcs/pull/166
 [recursiveUpdate]: https://nixos.org/manual/nixpkgs/stable/#function-library-lib.attrsets.recursiveUpdate
 
+## CI
+
+`flake.yml` is a reusable workflow that builds a whole flake: `checks`, `packages`,
+`devShells`, `nixosConfigurations`, `darwinConfigurations` and `homeConfigurations`, on
+x86_64 and aarch64 Linux and Apple Silicon. It evaluates once and only builds what no
+cache holds, so the caller never changes when the flake does:
+
+```yaml
+# .github/workflows/ci.yml
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions: {}
+jobs:
+  nix:
+    uses: kradalby/kranix/.github/workflows/flake.yml@main
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+```
+
+Require `nix / result` in branch rules; the other job names follow the flake.
+Builds read the Actions cache first, then tsnixcache. Only pushes to `main` upload to
+tsnixcache, and those builds skip the Actions cache, because its contents are unsigned.
+They also save the flake's inputs there, so a pull request does not download them again.
+
+The steps take their tools (`ciTools`, nix-eval-jobs) from kranix's `flake.lock`, not from
+the runner image. Only bash is the runner's until nix is there.
+
+Inputs, both optional: `systems` limits what is built, for example
+`aarch64-linux aarch64-darwin`. `raspberry-pi-cache: true` also trusts the
+nixos-raspberrypi cache, for flakes with a Pi.
+
+### Runners
+
+- **Mac**: at most one per run, after Linux has passed, and only when something real is
+  missing: a check, or a derivation without `preferLocalBuild`. That flag marks config
+  files and symlink trees. They are evaluated, not built, so a mistake in one shows up on
+  the Mac that uses it. A darwin system whose packages are cached needs no runner.
+- **arm Linux**: one for all checks and shells, with the packages they need. One for each
+  other package and each host. Linux builds inside a darwin system, like a VM image, run
+  here too.
+- **x86 Linux**: one per output. Set `meta.hestia.group = "small"` on checks that should
+  share one; a group must stay within one system.
+
+Call this workflow at `@main`, never a tag or commit: a fix here then reaches every repo
+at once. All other actions are tags, locked to commits in `.github/workflows/actions.lock`,
+in the caller and here. After changing a `uses:`, run `gh actions-lock`; it leaves this
+workflow out. `checks.x86_64-linux.ci-plan` tests how runners are planned.
+
+Rerun failed jobs within a week; after that, rerun all jobs.
+
 ## Other options
 
 `proxyVendor = true` fetches deps via the module proxy (`go mod download`) instead
