@@ -18,7 +18,7 @@ mkdir "$RUNNER_TEMP/bin"
 cat >"$RUNNER_TEMP/bin/nix" <<EOF
 #!$BASH
 [ "\$1" != run ] || { cat "$RUNNER_TEMP/evaluated"; exit; }
-[ "\$1" != config ] || { echo "http://tsnixcache?priority=35"; exit; }
+[ "\$1" != config ] || { echo "http://tsnixcache?priority=35 http://127.0.0.1:4117"; exit; }
 cat "$RUNNER_TEMP/show"
 EOF
 # The dry run also finds what is in UNSEEN, which nix-eval-jobs did not, and can
@@ -31,6 +31,8 @@ if [ "\$UNSEEN" = flaky ] && [ ! -e "$RUNNER_TEMP/asked" ]; then
   printf 'error: unable to download x\ndon'"'"'t know how to build these paths:\n' >&2
   exit 0
 fi
+if [ "\$UNSEEN" = evicted ] && [ "\$NIX_CONFIG" != "substituters = http://tsnixcache?priority=35" ]; then UNSEEN=dangling; fi
+[ "\$UNSEEN" != evicted ] || UNSEEN=
 shift 2
 { echo "these derivations will be built:"
   for root; do
@@ -194,6 +196,8 @@ UNSEEN=broken
 fails "a dry run that fails" "no daemon" plan "$tool_job" "$tool_drv"
 UNSEEN=dangling
 fails "a cache with a path that needs a lost one" "don't know how to build" plan "$tool_job" "$tool_drv"
+UNSEEN=evicted
+expect "the same in hestia" $'linux none\nmac macos-15 aarch64-darwin: tool' "$tool_job" "$tool_drv"
 UNSEEN=flaky
 expect "a cache that answers the second time" $'linux none\nmac macos-15 aarch64-darwin: tool' "$tool_job" "$tool_drv"
 UNSEEN=

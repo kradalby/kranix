@@ -282,9 +282,16 @@ jobs:
             jq -r ".$1[]" mac.json | xargs -r nix-store --realise --dry-run 2> dry-run &&
               ! grep "don't know how to build" dry-run
           }
+          # GitHub evicts parts of hestia's cache, which then offers a path but not what
+          # it refers to. A build copes with that, a dry run does not.
+          without_hestia() {
+            local caches
+            caches=$(nix config show substituters | tr ' ' '\n' | grep -v '^http://127\.0\.0\.1:' | paste -sd ' ')
+            NIX_CONFIG="substituters = $caches" "$@"
+          }
           # What nix would build for these outputs.
           needed() {
-            ask "$1" || { grep "unable to download" dry-run && ask "$1"; } || { cat dry-run; exit 1; }
+            ask "$1" || { grep "unable to download" dry-run && ask "$1"; } || without_hestia ask "$1" || { cat dry-run; exit 1; }
             sed -n 's|^ *\(/nix/store/.*\.drv\)$|\1|p' dry-run | sort -u > "$2"
           }
           needed arm arm
