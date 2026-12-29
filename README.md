@@ -170,8 +170,7 @@ Not in a fork: its `main` is what others merged upstream.
 Pushes to `main` also save the flake's inputs, so a pull request does not download them again.
 Each path is uploaded as soon as it is built, by `tsnixcache watch` from tsnixcache's `main`.
 
-If the Actions cache cannot be set up, the build goes on without it. Only a Mac build
-that needs something built on Linux in the same run then fails, unless it publishes.
+If the Actions cache cannot be set up, the build goes on without it.
 
 In a repo that `kradalby` does not own, the same caller works, with these differences:
 

@@ -19,6 +19,7 @@ mkdir "$RUNNER_TEMP/bin"
 cat >"$RUNNER_TEMP/bin/nix" <<EOF
 #!$BASH
 [ "\$1" != run ] || { cat "$RUNNER_TEMP/evaluated"; exit; }
+[ "\$1" != copy ] || { mkdir -p "$RUNNER_TEMP/linux-outputs"; echo "\${@:5}" >"$RUNNER_TEMP/copied"; exit; }
 [ "\$1" != config ] || { echo "http://tsnixcache?priority=35 http://127.0.0.1:4117"; exit; }
 cat "$RUNNER_TEMP/show"
 EOF
@@ -89,11 +90,13 @@ plan() {
   jq -s '{derivations: (add // {})}' <<<"$2" >"$RUNNER_TEMP/show"
   : >"$GITHUB_OUTPUT"
   run step >"$RUNNER_TEMP/log" 2>&1 || { cat "$RUNNER_TEMP/log"; return 1; }
-  jq -Rr 'capture("^(?<stage>linux|mac)=(?<plan>.*)$") // error("odd output: " + .) | .stage as $stage |
+  sed -n 's/^handover=//; t show; d; :show; s|/nix/store/||g; s/\.drv//g; p' "$GITHUB_OUTPUT" >"$RUNNER_TEMP/handover"
+  grep -v '^handover=' "$GITHUB_OUTPUT" | jq -Rr 'capture("^(?<stage>linux|mac)=(?<plan>.*)$") // error("odd output: " + .) | .stage as $stage |
     if .plan == "none" then "\($stage) none" else
       .plan | fromjson.include[] | "\($stage) \(.os) \(.name): \(.installables | gsub("/nix/store/|\\.drv\\^\\*"; ""))"
-    end' "$GITHUB_OUTPUT"
+    end'
 }
+hands() { [ "$(cat "$RUNNER_TEMP/handover")" = "$1" ]; }
 
 # expect NAME WANT JOBS DRVS
 expect() {
@@ -146,6 +149,16 @@ expect "linux parts of a mac build go to linux, cheap or not" \
 expect "linux parts of a mac check are built too" \
   $'linux ubuntu-24.04-arm aarch64-linux: vm\nmac macos-26 aarch64-darwin: test' \
   "$(job checks.$m.test $m test vm)" "$(drv test $m real vm; drv vm $l real)"
+
+passes "and handed to the Mac" hands "vm"
+expect "also when Linux builds it anyway" \
+  $'linux ubuntu-24.04-arm packages.aarch64-linux.vm: vm\nlinux ubuntu-24.04-arm aarch64-linux: kernel\nmac macos-26 aarch64-darwin: test' \
+  "$(job packages.$l.vm $l vm kernel; job checks.$m.test $m test vm kernel)" "$(drv test $m real vm; drv vm $l real kernel; drv kernel $l real)"
+passes "without what only Linux needs" hands "vm"
+PUBLISH=true expect "a run that publishes" \
+  $'linux ubuntu-24.04-arm aarch64-linux: vm\nmac macos-26 aarch64-darwin: test' \
+  "$(job checks.$m.test $m test vm)" "$(drv test $m real vm; drv vm $l real)"
+passes "hands over nothing" hands ""
 
 expect "a build is planned once" \
   $'linux ubuntu-24.04-arm packages.aarch64-linux.image: image\nmac none' \
@@ -311,6 +324,19 @@ passes "only stops the watcher" calls "wait-for"
 fails "a failed push" "" upload success 1 0
 passes "stops the watcher anyway" calls "push wait-for"
 fails "a failed watcher" "" upload success 0 1
+
+# export_outputs INSTALLABLES: the Mac needs vm and image
+yq -r 'explode(.) | .jobs.linux.steps[] | select(.name == "Export outputs for the Mac").run' "$1" >"$RUNNER_TEMP/export"
+export_outputs() {
+  : >"$GITHUB_OUTPUT"
+  : >"$RUNNER_TEMP/copied"
+  HANDOVER="/s/vm.drv /s/image.drv" PART=linux-outputs-0 INSTALLABLES=$1 run export
+}
+exports() { [ "$(cat "$RUNNER_TEMP/copied")" = "$1" ] && [ "$(cat "$GITHUB_OUTPUT")" = "$2" ]; }
+passes "a build the Mac needs" export_outputs "/s/a.drv^* /s/vm.drv^*"
+passes "exports only that" exports "/s/vm.drv^*" "part=linux-outputs-0"
+passes "a build the Mac does not need" export_outputs "/s/a.drv^* /s/m.drv^*"
+passes "exports nothing" exports "" ""
 
 # policy OWNER EVENT REF HEAD ACTOR WANT: who may publish, and as whom it joins the
 # tailnet. FORK=true: the repo is a fork. For these expressions JavaScript works
