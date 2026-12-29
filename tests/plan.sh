@@ -159,6 +159,15 @@ small() { job "$@" | jq -c '.meta.hestia.group = "small"'; }
 expect "a group shares a runner, without what is cached" \
   $'linux ubuntu-24.04 checks.x86_64-linux.c: xc\nlinux ubuntu-24.04 small: xa xb\nmac none' \
   "$(small checks.$x.a $x xa; small checks.$x.b $x xb; job checks.$x.c $x xc; small checks.$x.d $x xd | jq -c '.isCached = true')" ""
+expect "a group named like an output does not take it in" \
+  $'linux ubuntu-24.04 checks.x86_64-linux.b: xb\nlinux ubuntu-24.04 checks.x86_64-linux.b: xa\nmac none' \
+  "$(job checks.$x.a $x xa | jq -c '.meta.hestia.group = "checks.x86_64-linux.b"'; job checks.$x.b $x xb)" ""
+expect "a group that is not a string is none" \
+  $'linux ubuntu-24.04 checks.x86_64-linux.a: xa\nlinux ubuntu-24.04 checks.x86_64-linux.b: xb\nmac none' \
+  "$(job checks.$x.a $x xa | jq -c '.meta.hestia = "odd"'; job checks.$x.b $x xb | jq -c '.meta.hestia.group = 1')" ""
+expect "one derivation under two names gets one runner" \
+  $'linux ubuntu-24.04 checks.x86_64-linux.build: app\nmac none' \
+  "$(job checks.$x.build $x app; job packages.$x.default $x app)" ""
 fails "a group of two systems" "group small mixes systems" \
   plan "$(small checks.$x.a $x xa; small checks.$l.a $l la)" ""
 
@@ -302,3 +311,30 @@ passes "only stops the watcher" calls "wait-for"
 fails "a failed push" "" upload success 1 0
 passes "stops the watcher anyway" calls "push wait-for"
 fails "a failed watcher" "" upload success 0 1
+
+# policy OWNER EVENT REF HEAD ACTOR WANT: who may publish, and as whom it joins the
+# tailnet. For these expressions JavaScript works like GitHub.
+yq -o=json .env "$1" >"$RUNNER_TEMP/env.json"
+policy() {
+  [ "$(node -e '
+    const [file, owner, event, ref, head, actor] = process.argv.slice(1);
+    const github = {
+      repository_owner: owner, repository: owner + "/repo", event_name: event, ref, actor,
+      event: { pull_request: { head: { repo: { full_name: head || null } } } },
+    };
+    const env = JSON.parse(require("fs").readFileSync(file));
+    const get = (name) => String(new Function("github", "return " + env[name].replace(/^\s*\$\{\{|\}\}\s*$/g, ""))(github));
+    const id = get("TS_CLIENT_ID");
+    const role = id === "" ? "none" : get("TS_AUDIENCE") === "api.tailscale.com/" + id ? get("TS_TAG") : "mismatch";
+    console.log(get("MAIN"), get("PUBLISH"), role);
+  ' "$RUNNER_TEMP/env.json" "${@:1:5}")" = "$6" ]
+}
+main=refs/heads/main pr=refs/pull/1/merge
+passes "our main publishes" policy kradalby push $main "" kradalby "true true tag:github-builder"
+passes "our branches do not" policy kradalby push refs/heads/x "" kradalby "false false none"
+passes "our pull requests read" policy kradalby pull_request $pr kradalby/repo kradalby "false false tag:github-reader"
+passes "forks do not" policy kradalby pull_request $pr other/repo other "false false none"
+passes "nor does dependabot" policy kradalby pull_request $pr kradalby/repo "dependabot[bot]" "false false none"
+passes "a main of others does not publish" policy other push $main "" kradalby "true false none"
+passes "nor do their pull requests read" policy other pull_request $pr other/repo kradalby "false false none"
+passes "nor those from our fork" policy other pull_request $pr kradalby/repo kradalby "false false none"
