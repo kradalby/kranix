@@ -169,6 +169,8 @@ tsnixcache, and those builds skip the Actions cache, because its contents are un
 They also save the flake's inputs there, so a pull request does not download them again.
 Each path is uploaded as soon as it is built, by `tsnixcache watch` from tsnixcache's `main`.
 
+If the Actions cache cannot be set up, the build goes on without it.
+
 The steps take their tools (`ciTools`, nix-eval-jobs) from kranix's `flake.lock`, not from
 the runner image. Only bash is the runner's until nix is there.
 
