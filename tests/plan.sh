@@ -133,11 +133,11 @@ expect "a darwin system of config files needs no runner" "$none" \
   "$(job darwinConfigurations.mac $m system etc)" "$(drv system $m cheap etc; drv etc $m cheap)"
 
 expect "a real mac build gets a mac, without the config files" \
-  $'linux none\nmac macos-15 aarch64-darwin: tool' \
+  $'linux none\nmac macos-26 aarch64-darwin: tool' \
   "$(job darwinConfigurations.mac $m system etc tool)" "$(drv system $m cheap etc; drv etc $m cheap tool; drv tool $m real)"
 
 expect "a check runs even when it is cheap" \
-  $'linux none\nmac macos-15 aarch64-darwin: fmt' \
+  $'linux none\nmac macos-26 aarch64-darwin: fmt' \
   "$(job checks.$m.fmt $m fmt)" "$(drv fmt $m cheap)"
 
 expect "linux parts of a mac build go to linux, cheap or not" \
@@ -145,7 +145,7 @@ expect "linux parts of a mac build go to linux, cheap or not" \
   "$(job darwinConfigurations.mac $m system image unit)" "$(drv system $m cheap image unit; drv image $l real; drv unit $l cheap)"
 
 expect "linux parts of a mac check are built too" \
-  $'linux ubuntu-24.04-arm aarch64-linux: vm\nmac macos-15 aarch64-darwin: test' \
+  $'linux ubuntu-24.04-arm aarch64-linux: vm\nmac macos-26 aarch64-darwin: test' \
   "$(job checks.$m.test $m test vm)" "$(drv test $m real vm; drv vm $l real)"
 
 expect "a build is planned once" \
@@ -179,18 +179,18 @@ expect "neither does a download" "$none" \
 expect "nor what only a cached build needs" "$none" \
   "$(job checks.$m.tool $m tool compiler vm)" "$(drv tool $m real compiler vm; drv compiler $m real; drv vm $l real)"
 expect "but what another build needs as well is built" \
-  $'linux none\nmac macos-15 aarch64-darwin: compiler test' \
+  $'linux none\nmac macos-26 aarch64-darwin: compiler test' \
   "$(job checks.$m.tool $m tool compiler; job checks.$m.test $m test compiler)" \
   "$(drv tool $m real compiler; drv test $m real compiler; drv compiler $m real)"
 CACHED=lib
 expect "an output nobody asks for may be missing" "$none" \
   "$(job darwinConfigurations.mac $m system lib)" "$(drv system $m cheap lib; drv lib $m real)"
 expect "an output somebody asks for may not" \
-  $'linux none\nmac macos-15 aarch64-darwin: lib' \
+  $'linux none\nmac macos-26 aarch64-darwin: lib' \
   "$(job darwinConfigurations.mac $m system lib)" "$(drv system $m cheap lib:doc; drv lib $m real)"
 UNSEEN=lib
 expect "also when evaluation looked at another output only" \
-  $'linux none\nmac macos-15 aarch64-darwin: lib' \
+  $'linux none\nmac macos-26 aarch64-darwin: lib' \
   "$(job darwinConfigurations.mac $m system apps path)" \
   "$(drv system $m cheap apps path; drv apps $m cheap lib; drv path $m cheap lib:doc; drv lib $m real)"
 UNSEEN=broken
@@ -198,9 +198,9 @@ fails "a dry run that fails" "no daemon" plan "$tool_job" "$tool_drv"
 UNSEEN=dangling
 fails "a cache with a path that needs a lost one" "don't know how to build" plan "$tool_job" "$tool_drv"
 UNSEEN=evicted
-expect "the same in hestia" $'linux none\nmac macos-15 aarch64-darwin: tool' "$tool_job" "$tool_drv"
+expect "the same in hestia" $'linux none\nmac macos-26 aarch64-darwin: tool' "$tool_job" "$tool_drv"
 UNSEEN=flaky
-expect "a cache that answers the second time" $'linux none\nmac macos-15 aarch64-darwin: tool' "$tool_job" "$tool_drv"
+expect "a cache that answers the second time" $'linux none\nmac macos-26 aarch64-darwin: tool' "$tool_job" "$tool_drv"
 UNSEEN=
 FETCHED=tool
 expect "an output that another cache has needs no runner" "$none" "$(job packages.$m.tool $m tool)" ""
@@ -214,7 +214,7 @@ fails "an error for what it needs" "tsnixcache answered 500 for /nix/store/sick-
 CACHED=down
 odd_job=$(job checks.$m.odd $m odd)
 expect "an output without a path is built, and not asked for" \
-  $'linux none\nmac macos-15 aarch64-darwin: odd' "$odd_job" "$(drv odd $m unknown)"
+  $'linux none\nmac macos-26 aarch64-darwin: odd' "$odd_job" "$(drv odd $m unknown)"
 fails "a cache that does not answer" "tsnixcache answered 000/curl-7" plan "$tool_job" "$tool_drv"
 CACHED=broken
 fails "a cache that breaks off" "tsnixcache answered 200/curl-18" plan "$tool_job" "$tool_drv"
