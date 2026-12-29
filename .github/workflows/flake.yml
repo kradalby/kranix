@@ -489,7 +489,10 @@ jobs:
             tar -C "$RUNNER_TEMP" -xf "$part"
             rm "$part"
           done
-          nix copy --quiet --no-check-sigs --all --from "file://$RUNNER_TEMP/linux-outputs"
+          # By name: with --all, nix copied a path before what it refers to.
+          read -ra drvs <<< "$HANDOVER"
+          nix-store --query --outputs "${drvs[@]}" |
+            nix copy --stdin --quiet --no-check-sigs --from "file://$RUNNER_TEMP/linux-outputs"
           rm -r "$RUNNER_TEMP/linux-outputs"
       # Uploads each path as soon as it is built, so a deploy need not wait for the
       # whole job, and a job that dies keeps what it finished. It also uploads
