@@ -515,9 +515,22 @@ jobs:
     env: *build-env
     steps: *build
 
+  # GitHub cancels a job that it finds no Mac for. A second try often gets one.
+  mac-retry:
+    needs: [eval, linux, mac]
+    if: ${{ !cancelled() && needs.mac.result == 'cancelled' }}
+    name: Mac, second try
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    permissions: *permissions
+    strategy:
+      matrix: ${{ fromJSON(needs.eval.outputs.mac) }}
+    env: *build-env
+    steps: *build
+
   # Fixed name to require in branch rules; matrix job names change.
   result:
-    needs: [eval, linux, mac]
+    needs: [eval, linux, mac, mac-retry]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -529,7 +542,7 @@ jobs:
           LINUX_PLAN: ${{ needs.eval.outputs.linux }}
           LINUX: ${{ needs.linux.result }}
           MAC_PLAN: ${{ needs.eval.outputs.mac }}
-          MAC: ${{ needs.mac.result }}
+          MAC: ${{ needs.mac.result == 'cancelled' && needs.mac-retry.result || needs.mac.result }}
         run: |
           echo "eval: $EVAL, linux: $LINUX, mac: $MAC"
           stage() {

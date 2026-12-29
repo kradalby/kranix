@@ -182,6 +182,7 @@ nixos-raspberrypi cache, for flakes with a Pi.
   missing: a check, or a derivation without `preferLocalBuild`. That flag marks config
   files and symlink trees. They are evaluated, not built, so a mistake in one shows up on
   the Mac that uses it. A darwin system whose packages are cached needs no runner.
+  When GitHub finds no Mac and cancels the job, the run asks once more by itself.
 - **arm Linux**: one for all checks and shells, with the packages they need. One for each
   other package and each host. Linux builds inside a darwin system, like a VM image, run
   here too.
