@@ -31,8 +31,9 @@ defaults:
 env:
   MAIN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
   # Pushes to our own main only: whatever tsnixcache holds, the fleet trusts.
-  # Tailscale checks for `main` by name. The owner is that of the calling repo.
-  PUBLISH: ${{ github.repository_owner == 'kradalby' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+  # Tailscale checks for `main` by name. The owner is that of the calling repo. A
+  # fork's main is what others merged upstream.
+  PUBLISH: ${{ github.repository_owner == 'kradalby' && !github.event.repository.fork && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
   # Pushes may write to tsnixcache, our own pull requests only read. Forks and
   # dependabot get no OIDC token, and Tailscale refuses other owners, so they
   # build on hestia alone.
@@ -42,7 +43,7 @@ env:
   # skips tsnixcache.
   TS_CLIENT_ID: >-
     ${{ github.repository_owner == 'kradalby' && (
-    github.event_name == 'push' && github.ref == 'refs/heads/main' && 'TBP7tFZgn391CNTRL-kQxQHkFcx121CNTRL'
+    github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.repository.fork && 'TBP7tFZgn391CNTRL-kQxQHkFcx121CNTRL'
     || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]') && 'TBP7tFZgn391CNTRL-kKKaWHHwX911CNTRL'
     ) || '' }}
   TS_AUDIENCE: >-
