@@ -313,14 +313,15 @@ passes "stops the watcher anyway" calls "push wait-for"
 fails "a failed watcher" "" upload success 0 1
 
 # policy OWNER EVENT REF HEAD ACTOR WANT: who may publish, and as whom it joins the
-# tailnet. For these expressions JavaScript works like GitHub.
+# tailnet. FORK=true: the repo is a fork. For these expressions JavaScript works
+# like GitHub.
 yq -o=json .env "$1" >"$RUNNER_TEMP/env.json"
 policy() {
   [ "$(node -e '
     const [file, owner, event, ref, head, actor] = process.argv.slice(1);
     const github = {
       repository_owner: owner, repository: owner + "/repo", event_name: event, ref, actor,
-      event: { pull_request: { head: { repo: { full_name: head || null } } } },
+      event: { repository: { fork: process.env.FORK === "true" }, pull_request: { head: { repo: { full_name: head || null } } } },
     };
     const env = JSON.parse(require("fs").readFileSync(file));
     const get = (name) => String(new Function("github", "return " + env[name].replace(/^\s*\$\{\{|\}\}\s*$/g, ""))(github));
@@ -335,6 +336,8 @@ passes "our branches do not" policy kradalby push refs/heads/x "" kradalby "fals
 passes "our pull requests read" policy kradalby pull_request $pr kradalby/repo kradalby "false false tag:github-reader"
 passes "forks do not" policy kradalby pull_request $pr other/repo other "false false none"
 passes "nor does dependabot" policy kradalby pull_request $pr kradalby/repo "dependabot[bot]" "false false none"
+FORK=true passes "the main of our fork does not publish" policy kradalby push $main "" kradalby "true false none"
+FORK=true passes "pull requests in our fork read" policy kradalby pull_request $pr kradalby/repo kradalby "false false tag:github-reader"
 passes "a main of others does not publish" policy other push $main "" kradalby "true false none"
 passes "nor do their pull requests read" policy other pull_request $pr other/repo kradalby "false false none"
 passes "nor those from our fork" policy other pull_request $pr kradalby/repo kradalby "false false none"
