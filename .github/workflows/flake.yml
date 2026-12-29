@@ -515,10 +515,11 @@ jobs:
     env: *build-env
     steps: *build
 
-  # GitHub cancels a job that it finds no Mac for. A second try often gets one.
+  # `abandoned`: GitHub found no Mac. Its API and website call that `cancelled`.
+  # A second try often gets one.
   mac-retry:
     needs: [eval, linux, mac]
-    if: ${{ !cancelled() && needs.mac.result == 'cancelled' }}
+    if: ${{ !cancelled() && needs.mac.result == 'abandoned' }}
     name: Mac, second try
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
@@ -542,7 +543,7 @@ jobs:
           LINUX_PLAN: ${{ needs.eval.outputs.linux }}
           LINUX: ${{ needs.linux.result }}
           MAC_PLAN: ${{ needs.eval.outputs.mac }}
-          MAC: ${{ needs.mac.result == 'cancelled' && needs.mac-retry.result || needs.mac.result }}
+          MAC: ${{ needs.mac.result == 'abandoned' && needs.mac-retry.result || needs.mac.result }}
         run: |
           echo "eval: $EVAL, linux: $LINUX, mac: $MAC"
           stage() {
