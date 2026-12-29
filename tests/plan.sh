@@ -4,7 +4,7 @@
 # usage: plan.sh path/to/flake.yml
 set -euo pipefail
 
-export RUNNER_TEMP GITHUB_OUTPUT GITHUB_STEP_SUMMARY MATRIX TS_CLIENT_ID=id CACHED= UNSEEN= FETCHED=
+export RUNNER_TEMP GITHUB_OUTPUT GITHUB_STEP_SUMMARY TS_CLIENT_ID=id CACHED= UNSEEN= FETCHED=
 RUNNER_TEMP=$(mktemp -d)
 GITHUB_OUTPUT=$RUNNER_TEMP/output
 GITHUB_STEP_SUMMARY=$RUNNER_TEMP/summary
@@ -87,7 +87,6 @@ run() { bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/$1"; }
 plan() {
   echo "$1" >"$RUNNER_TEMP/jobs.jsonl"
   jq -s '{derivations: (add // {})}' <<<"$2" >"$RUNNER_TEMP/show"
-  MATRIX=$(jq -sc '{include: (map({name: .attr, system, os: "unused", installables: "\(.drvPath)^*"}) | unique_by(.installables))}' <<<"$1")
   : >"$GITHUB_OUTPUT"
   run step >"$RUNNER_TEMP/log" 2>&1 || { cat "$RUNNER_TEMP/log"; return 1; }
   jq -Rr 'capture("^(?<stage>linux|mac)=(?<plan>.*)$") // error("odd output: " + .) | .stage as $stage |
@@ -153,8 +152,15 @@ expect "a build is planned once" \
   "$(job packages.$l.image $l image; job darwinConfigurations.mac $m system image)" "$(drv system $m cheap image; drv image $l real)"
 
 expect "x86 outputs and hosts do not share a runner" \
-  $'linux ubuntu-24.04-arm nixosConfigurations.pi: pi\nlinux ubuntu-24.04 checks.x86_64-linux.a: xa\nlinux ubuntu-24.04 checks.x86_64-linux.b: xb\nmac none' \
+  $'linux ubuntu-24.04 checks.x86_64-linux.a: xa\nlinux ubuntu-24.04 checks.x86_64-linux.b: xb\nlinux ubuntu-24.04-arm nixosConfigurations.pi: pi\nmac none' \
   "$(job nixosConfigurations.pi $l pi; job checks.$x.a $x xa; job checks.$x.b $x xb)" ""
+
+small() { job "$@" | jq -c '.meta.hestia.group = "small"'; }
+expect "a group shares a runner, without what is cached" \
+  $'linux ubuntu-24.04 checks.x86_64-linux.c: xc\nlinux ubuntu-24.04 small: xa xb\nmac none' \
+  "$(small checks.$x.a $x xa; small checks.$x.b $x xb; job checks.$x.c $x xc; small checks.$x.d $x xd | jq -c '.isCached = true')" ""
+fails "a group of two systems" "group small mixes systems" \
+  plan "$(small checks.$x.a $x xa; small checks.$l.a $l la)" ""
 
 # hugin: packages.default is also checks.build, and both need the frontend.
 expect "arm checks, shells and the packages they need share a runner" \
