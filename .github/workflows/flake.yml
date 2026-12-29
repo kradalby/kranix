@@ -70,8 +70,8 @@ jobs:
       # Evaluation unpacks every flake input, which takes longer than evaluating.
       # Main saves them for the pull requests. It does not read them itself when it
       # publishes: any workflow on main can write to this cache, and the fleet
-      # trusts what main publishes. Otherwise it takes only an exact match, so that
-      # inputs no longer in use are not saved again.
+      # trusts what main publishes. A main that does not publish takes only an exact
+      # match, so that inputs no longer in use are not saved again.
       - name: Restore flake inputs
         id: inputs
         if: env.PUBLISH != 'true'
@@ -159,8 +159,7 @@ jobs:
         with:
           version: v3.2.0
           upstream-cache-filter: true
-          # Derivations travel in the artifact below, so do not fill the cache
-          # with them too.
+          # This job builds nothing that others need from the cache.
           read-only: true
       - name: Write selector
         env:
@@ -261,7 +260,8 @@ jobs:
       # are large, and get their own.
       #
       # shortcut: a Mac gets a Linux output from the caches only. A fork's pull
-      # request cannot write to one, so there such a Mac build fails. Pass the
+      # request cannot write to one, nor can a build when hestia did not start and
+      # it does not publish, so there such a Mac build fails. Pass the
       # output in an artifact when a repo has a Mac check that needs Linux.
       - id: rows
         name: Plan runners
@@ -270,8 +270,9 @@ jobs:
           # What is missing, one row per derivation or meta.hestia.group. Not
           # hestia's own matrix action: that fails when hestia did not start.
           MATRIX=$(jq -sc '
-            map(select(.isCached | not)) | unique_by(.drvPath) | group_by(.meta.hestia.group // .attr) |
-            {include: map((.[0].meta.hestia.group // .[0].attr) as $name |
+            def group: .meta.hestia.group? | strings;
+            map(select(.isCached | not)) | unique_by(.drvPath) | group_by((group | [.]) // .attr) |
+            {include: map((.[0] | group // .attr) as $name |
               if (map(.system) | unique | length) > 1 then error("group \($name) mixes systems") else . end |
               {name: $name, system: .[0].system, installables: (map(.drvPath + "^*") | join(" "))})}' jobs.jsonl)
           jq --slurpfile jobs jobs.jsonl '

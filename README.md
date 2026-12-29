@@ -169,15 +169,17 @@ tsnixcache, and those builds skip the Actions cache, because its contents are un
 They also save the flake's inputs there, so a pull request does not download them again.
 Each path is uploaded as soon as it is built, by `tsnixcache watch` from tsnixcache's `main`.
 
-If the Actions cache cannot be set up, the build goes on without it.
+If the Actions cache cannot be set up, the build goes on without it. Only a Mac build
+that needs something built on Linux in the same run then fails, unless it publishes.
 
 In a repo that `kradalby` does not own, the same caller works, with these differences:
 
 - No tsnixcache, neither to read nor to upload. Builds use the Actions cache and
   cache.nixos.org, also on `main`. There is nothing to configure.
 - The caller still has to grant `id-token: write`, because the jobs ask for it. GitHub
-  refuses to start the run otherwise. Nothing uses the token there.
-- The default branch must be `main`, or no run saves the flake's inputs for the others.
+  refuses to start the run otherwise. This workflow does not use the token there.
+- Only pushes to `main` save the flake's inputs. With another default branch, most pull
+  requests download them each time.
 
 The steps take their tools (`ciTools`, nix-eval-jobs) from kranix's `flake.lock`, not from
 the runner image. Only bash is the runner's until nix is there.

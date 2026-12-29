@@ -95,7 +95,7 @@
         }
         # The same on every system, so one is enough.
         // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
-          ci-plan = pkgs.runCommand "ci-plan" { nativeBuildInputs = ciTools pkgs ++ [ pkgs.yq-go ]; } ''
+          ci-plan = pkgs.runCommand "ci-plan" { nativeBuildInputs = ciTools pkgs ++ [ pkgs.yq-go pkgs.nodejs ]; } ''
             bash ${./tests/plan.sh} ${./.github/workflows/flake.yml}
             touch $out
           '';
