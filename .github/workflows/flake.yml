@@ -63,6 +63,7 @@ jobs:
       tools: ${{ steps.tools.outputs.paths }}
       linux: ${{ steps.rows.outputs.linux }}
       mac: ${{ steps.rows.outputs.mac }}
+      handover: ${{ steps.rows.outputs.handover }}
       uploader: ${{ steps.uploader.outputs.drvs }}
     steps:
       - uses: actions/checkout@v7.0.1
@@ -260,10 +261,9 @@ jobs:
       # because each would build the same dependencies. Other packages and hosts
       # are large, and get their own.
       #
-      # shortcut: a Mac gets a Linux output from the caches only. A fork's pull
-      # request cannot write to one, nor can a build when hestia did not start and
-      # it does not publish, so there such a Mac build fails. Pass the
-      # output in an artifact when a repo has a Mac check that needs Linux.
+      # A Mac gets the Linux outputs it needs from tsnixcache when this run publishes.
+      # Otherwise in an artifact: a fork's pull request cannot write to hestia, and
+      # hestia may not have started.
       - id: rows
         name: Plan runners
         run: |
@@ -361,13 +361,17 @@ jobs:
                 | select($by[.key])) as $input (.; .[$input.key] |= (. + $input.value | unique))) as $next |
               if $next == . then . else $next | walk_down end;
             ($mac.roots | map(select($by[.]) | {(.): ($by[.].outputs | keys)}) | add // {} | walk_down) as $wanted |
-            ($wanted | to_entries | map(.value as $names | $by[.key] | select(missing($names)) |
+            ($wanted | to_entries | map(.value as $names | $by[.key] | select(missing($names)))) as $builds |
+            ($builds | map(
               # nix builds these itself, on any system
               select(.system != "builtin") |
               select(.left | not) |
               select(.drv | IN($planned[]) | not) |
               {system, drvs: [.drv]}
             )) as $found |
+            # What the Mac takes straight from Linux.
+            ([$builds[] | select(.system == "aarch64-darwin" and (.left | not)) | .inputs | keys[]]) as $inputs |
+            ($builds | map(select(.system | endswith("-linux")) | .drv | select(IN($inputs[])))) as $handover |
 
             ($native | map(select(.system == "aarch64-linux" and any(.drvs[]; IN($mac.arm[], ($arm | split("\n")[])))))) as $shared |
             {
@@ -376,9 +380,12 @@ jobs:
                 ($shared + ($found | map(select(.system != "aarch64-darwin"))) | group_by(.system) | map(row(.[0].system)))
               ),
               mac: ($found | map(select(.system == "aarch64-darwin")) | if . == [] then [] else [row("aarch64-darwin")] end)
-            } | to_entries[] | "\(.key)=" + (if .value == [] then "none" else {include: .value} | tojson end)
-          ' > plan
+            } | (to_entries[] | "\(.key)=" + (if .value == [] then "none" else {include: .value} | tojson end)),
+            "handover=\($handover | join(" "))"
+          ' > rows
+          grep -v '^handover=' rows > plan
           tee -a "$GITHUB_OUTPUT" < plan
+          [ "$PUBLISH" = true ] || grep '^handover=' rows | tee -a "$GITHUB_OUTPUT"
           jq -r '.[] | select(.left) | "left to the Mac that uses it: " + .drv' drvs.json
           {
             jq -rs '"\(length) outputs, \(map(select(.isCached)) | length) found in a cache.\n"' jobs.jsonl
@@ -442,6 +449,7 @@ jobs:
     env: &build-env
       INSTALLABLES: ${{ matrix.installables }}
       TOOLS: ${{ needs.eval.outputs.tools }}
+      HANDOVER: ${{ needs.eval.outputs.handover }}
     steps: &build
       # Some package tests need them. NixOS allows them; Ubuntu's AppArmor does not.
       - name: Allow user namespaces
@@ -468,6 +476,21 @@ jobs:
           read -ra installables <<< "$INSTALLABLES"
           nix copy --quiet --no-check-sigs --from "file://$RUNNER_TEMP/drvs" "${installables[@]%^\*}" ${UPLOADER:+"$UPLOADER"}
           rm -r "$RUNNER_TEMP/drvs" "$RUNNER_TEMP/drvs.tar.zst"
+      - uses: actions/download-artifact@v8.0.2
+        if: runner.os == 'macOS' && env.HANDOVER != ''
+        with:
+          pattern: linux-outputs-*
+          path: ${{ runner.temp }}
+          merge-multiple: true
+      - name: Import outputs from Linux
+        if: runner.os == 'macOS' && env.HANDOVER != ''
+        run: |
+          for part in "$RUNNER_TEMP"/linux-outputs-*.tar; do
+            tar -C "$RUNNER_TEMP" -xf "$part"
+            rm "$part"
+          done
+          nix copy --quiet --no-check-sigs --all --from "file://$RUNNER_TEMP/linux-outputs"
+          rm -r "$RUNNER_TEMP/linux-outputs"
       # Uploads each path as soon as it is built, so a deploy need not wait for the
       # whole job, and a job that dies keeps what it finished. It also uploads
       # itself, so only the first runner of a system has to build it.
@@ -491,6 +514,31 @@ jobs:
         run: |
           read -ra installables <<< "$INSTALLABLES"
           nix build -L --keep-going --no-link "${installables[@]}"
+      # shortcut: the whole closure, also what cache.nixos.org has. Leave that out
+      # when a large one makes this slow.
+      - name: Export outputs for the Mac
+        id: export
+        if: runner.os == 'Linux' && env.HANDOVER != ''
+        env:
+          PART: linux-outputs-${{ strategy.job-index }}
+        run: |
+          read -ra installables <<< "$INSTALLABLES"
+          outputs=()
+          for i in "${installables[@]}"; do
+            if [[ " $HANDOVER " = *" ${i%^\*} "* ]]; then outputs+=("$i"); fi
+          done
+          if [ "${#outputs[@]}" = 0 ]; then exit; fi
+          nix copy --quiet --to "file://$RUNNER_TEMP/linux-outputs?compression=zstd" "${outputs[@]}"
+          tar -C "$RUNNER_TEMP" -cf "$RUNNER_TEMP/$PART.tar" linux-outputs
+          echo "part=$PART" >> "$GITHUB_OUTPUT"
+      - if: steps.export.outputs.part != ''
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ steps.export.outputs.part }}
+          path: ${{ runner.temp }}/${{ steps.export.outputs.part }}.tar
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
       # After a failure too, so the next run does not start over. The push is for
       # requested outputs that came from another cache: the watcher skips those.
       - name: Upload to tsnixcache
