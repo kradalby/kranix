@@ -29,19 +29,22 @@ defaults:
     shell: bash
 
 env:
-  # Pushes to main only: whatever tsnixcache holds, the fleet trusts. Tailscale
-  # checks for `main` by name.
-  PUBLISH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+  MAIN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+  # Pushes to our own main only: whatever tsnixcache holds, the fleet trusts.
+  # Tailscale checks for `main` by name. The owner is that of the calling repo.
+  PUBLISH: ${{ github.repository_owner == 'kradalby' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
   # Pushes may write to tsnixcache, our own pull requests only read. Forks and
-  # dependabot get no OIDC token, so they build on hestia alone.
+  # dependabot get no OIDC token, and Tailscale refuses other owners, so they
+  # build on hestia alone.
   #
   # Ids are from tailscale/federated_ci.tf in infrastructure, and not secret.
   # Tailscale checks the event too, so editing this grants nothing. An empty id
   # skips tsnixcache.
   TS_CLIENT_ID: >-
-    ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'TBP7tFZgn391CNTRL-kQxQHkFcx121CNTRL'
+    ${{ github.repository_owner == 'kradalby' && (
+    github.event_name == 'push' && github.ref == 'refs/heads/main' && 'TBP7tFZgn391CNTRL-kQxQHkFcx121CNTRL'
     || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]') && 'TBP7tFZgn391CNTRL-kKKaWHHwX911CNTRL'
-    || '' }}
+    ) || '' }}
   TS_AUDIENCE: >-
     ${{ github.event_name == 'push' && 'api.tailscale.com/TBP7tFZgn391CNTRL-kQxQHkFcx121CNTRL'
     || 'api.tailscale.com/TBP7tFZgn391CNTRL-kKKaWHHwX911CNTRL' }}
@@ -65,16 +68,18 @@ jobs:
         with:
           persist-credentials: false
       # Evaluation unpacks every flake input, which takes longer than evaluating.
-      # Main saves them for the pull requests. It does not read them itself: any
-      # workflow on main can write to this cache, and the fleet trusts what main
-      # publishes. That also leaves out inputs no longer in use.
+      # Main saves them for the pull requests. It does not read them itself when it
+      # publishes: any workflow on main can write to this cache, and the fleet
+      # trusts what main publishes. Otherwise it takes only an exact match, so that
+      # inputs no longer in use are not saved again.
       - name: Restore flake inputs
+        id: inputs
         if: env.PUBLISH != 'true'
         uses: actions/cache/restore@v6.1.0
         with:
           path: ~/.cache/nix
           key: flake-inputs-${{ hashFiles('**/flake.lock', '.tack/*') }}
-          restore-keys: flake-inputs-
+          restore-keys: ${{ env.MAIN != 'true' && 'flake-inputs-' || '' }}
       # Before nix: tsnixcache is reachable on the tailnet only.
       - &tailnet
         name: Join tailnet
@@ -216,7 +221,7 @@ jobs:
               else "evaluated \(.attr)" end'
           jq -es 'all(.error | not)' "$RUNNER_TEMP/jobs.jsonl" > /dev/null
       - name: Save flake inputs
-        if: env.PUBLISH == 'true'
+        if: env.MAIN == 'true' && steps.inputs.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6.1.0
         with:
           path: ~/.cache/nix
